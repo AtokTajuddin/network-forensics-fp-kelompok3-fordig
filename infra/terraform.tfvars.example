@@ -1,0 +1,8 @@
+# terraform.tfvars.example (salin jadi terraform.tfvars, isi nilai asli)
+subscription_id      = "00000000-0000-0000-0000-000000000000"
+location             = "<region yang diizinkan policy Students>"
+# compute_location   = "eastasia" # region env + job Container Apps (default eastasia)
+storage_account_name = "stnfpkel3xxxxxx"
+image                = "ghcr.io/<owner>/nfp:0.1.0" # owner huruf kecil; token pull GHCR via env TF_VAR_ghcr_pull_token
+members_same_tenant  = {} # "nama" = "upn@tenant"
+members_guest        = {} # "nama" = "email@luar"
