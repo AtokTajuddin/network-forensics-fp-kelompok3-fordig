@@ -1,0 +1,5 @@
+azure-identity==1.27.1
+azure-storage-blob==12.31.1
+azure-storage-queue==12.18.2
+stix2==3.0.2
+stix2-matcher==3.0.0
