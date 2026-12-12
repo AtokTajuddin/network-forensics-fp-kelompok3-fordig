@@ -1,0 +1,76 @@
+# PR: validasi rules/. Merge ke main: upload ke blob cases/_config/ (login Azure via OIDC).
+name: rules
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "rules/**"
+      - ".github/scripts/validate_rules.py"
+      - ".github/workflows/rules.yml"
+  push:
+    branches: [main]
+    paths:
+      - "rules/**"
+      - ".github/scripts/validate_rules.py"
+      - ".github/workflows/rules.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rules-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validasi format rules
+        run: python3 .github/scripts/validate_rules.py rules
+
+  deploy:
+    needs: validate
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # token OIDC untuk azure/login; hanya di job ini
+    env:
+      ACCOUNT: ${{ vars.NFP_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login Azure (OIDC, tanpa secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Upload ke cases/_config/ (+ arsip _history/<commit>/)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          {
+            echo "### Rules ter-deploy dari commit \`${GITHUB_SHA}\`"
+            echo
+            echo "| File | SHA-256 | Blob |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in rules/*.json; do
+            name="$(basename "$f")"
+            sum="$(sha256sum "$f" | cut -d' ' -f1)"
+            for dest in "_config/${name}" "_config/_history/${GITHUB_SHA}/${name}"; do
+              az storage blob upload --auth-mode login \
+                --account-name "$ACCOUNT" --container-name cases \
+                --file "$f" --name "$dest" --overwrite \
+                --content-type application/json \
+                --metadata git_commit="$GITHUB_SHA" git_actor="$GITHUB_ACTOR" \
+                           workflow_run="$GITHUB_RUN_ID" sha256="$sum" \
+                --only-show-errors -o none
+            done
+            echo "| \`${name}\` | \`${sum}\` | \`cases/_config/${name}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done

@@ -1,0 +1,124 @@
+# PR: build + smoke test image (tanpa push). Merge ke main: push ke GHCR (private)
+# dengan tag sha-<commit>, lalu job-nfp di Azure di-update ke image itu.
+name: worker
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - ".github/workflows/worker.yml"
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - ".github/workflows/worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/atoktajuddin/nfp
+  RESOURCE_GROUP: rg-nfp-app
+  JOB_NAME: job-nfp
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push ke ghcr.io pakai GITHUB_TOKEN
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: |
+          short="${GITHUB_SHA::7}"
+          echo "short=${short}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${short}" >> "$GITHUB_OUTPUT"
+
+      - name: Cek sintaks nfp.py
+        run: python3 -m py_compile worker/nfp.py
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build lalu load ke Docker lokal runner, supaya bisa di-smoke-test sebelum push.
+      # provenance/sbom dimatikan: tanpa blob attestation tambahan di GHCR.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: worker
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          build-args: GIT_COMMIT=${{ steps.meta.outputs.short }}
+          tags: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test (zeek + JA4, tshark, library Python)
+        run: |
+          docker run --rm --entrypoint sh "${IMAGE}:${{ steps.meta.outputs.tag }}" -c '
+            set -e
+            zeek -N | grep -i ja4
+            tshark --version | head -1
+            python3 -c "import azure.identity, azure.storage.blob, azure.storage.queue, stix2, stix2matcher; print(\"python deps OK\")"
+            python3 /opt/nfp/nfp.py --help >/dev/null && echo "nfp.py OK"
+          '
+
+      - name: Login GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push ke GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: docker push "${IMAGE}:${{ steps.meta.outputs.tag }}"
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # token OIDC untuk azure/login; hanya di job ini
+    steps:
+      - name: Login Azure (OIDC, tanpa secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Update image job-nfp
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          az containerapp job update -g "$RESOURCE_GROUP" -n "$JOB_NAME" \
+            --image "${IMAGE}:${TAG}" --only-show-errors -o none
+          now="$(az containerapp job show -g "$RESOURCE_GROUP" -n "$JOB_NAME" \
+            --query 'properties.template.containers[0].image' -o tsv)"
+          echo "image aktif: $now"
+          test "$now" = "${IMAGE}:${TAG}"
+          {
+            echo "### Worker ter-deploy"
+            echo "- Image: \`${now}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

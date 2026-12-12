@@ -1,0 +1,7 @@
+# Perubahan di path ini langsung ter-deploy ke Azure setelah merge,
+# jadi wajib di-approve code owner (aktifkan "Require review from Code Owners"
+# di branch protection main). Path lain (mis. src/nfp/) cukup review rekan.
+/rules/    @AtokTajuddin
+/worker/   @AtokTajuddin
+/infra/    @AtokTajuddin
+/.github/  @AtokTajuddin
