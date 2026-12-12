@@ -2,9 +2,11 @@
 
 Pipeline forensik jaringan luring untuk mengolah rekaman lalu lintas paket `.pcap` dan `.pcapng` (beserta TLS key log bila tersedia) menjadi linimasa serangan UTC, profil host terdampak, dan laporan investigasi yang tertaut hingga nomor paket. Proyek ini dikerjakan oleh Kelompok 3 sebagai Proyek Akhir (Proyek 5) mata kuliah Digital Forensics (ET234712), Program Studi Sarjana Teknologi Informasi, FTEIC, Institut Teknologi Sepuluh Nopember.
 
-Dokumen perencanaan lengkap tersedia pada [Rencana Proyek Akhir Network Forensics Pipeline.pdf](./Rencana%20Proyek%20Akhir%20Network%20Forensics%20Pipeline.pdf).
+Dokumen perencanaan lengkap tersedia pada [Rencana Proyek Akhir Network Forensics Pipeline.pdf](./docs/Rencana%20Proyek%20Akhir%20Network%20Forensics%20Pipeline.pdf).
 
 ## Arsitektur Sistem
+
+Arsitektur terbagi dua lapis: **arsitektur logis** (modul forensik di bawah) dan **deployment Azure** yang sudah terpasang (lihat [Deployment Azure](#deployment-azure)). Gambar [rancangan target awal](./docs/azure-architecture.png) masih memuat portal Container Apps dan VM uji. Keduanya belum dibangun.
 
 Sistem memisahkan lapisan inti deterministik (Zona A) dari lapisan agen triase opsional (Zona B). Modul 1 sampai 5 berjalan penuh secara luring tanpa ketergantungan internet maupun model bahasa. Lapisan 5b hanya membaca artefak hasil ekstraksi dan deteksi secara read-only untuk menyusun korelasi kill-chain MITRE ATT&CK serta tanya jawab forensik interaktif.
 
@@ -49,6 +51,102 @@ Tiga batas keamanan forensik yang dijaga pada seluruh alur:
 2. Seluruh deteksi primer (beacon C2, DNS tunneling, eksfiltrasi data, unduhan berkas eksekusi, dan anomali sertifikat TLS) menggunakan aturan deterministik dengan ambang konfigurasi eksternal sehingga setiap alert tertaut langsung ke `zeek_uid` dan `frame.number`.
 3. Lapisan 5b dibatasi pada lima tool read-only (`query_alerts`, `get_host_profile`, `query_zeek`, `lookup_packets`, `get_http_object_meta`) dengan batas maksimum 8 iterasi; setiap sitasi divalidasi ulang oleh Deterministic Citation Verifier sebelum tampil di laporan, seluruh jejak panggilan direkam ke `agent_trace.jsonl` lalu di-hash oleh Modul 2, dan sistem beralih otomatis ke `--ai-mode off` bila Ollama lokal tidak aktif.
 
+## Deployment Azure
+
+Pemrosesan di cloud bersifat **event-driven**: unggah PCAP ke blob `evidence` otomatis memicu analisis. Bila tidak ada kasus, worker turun ke nol replika, sehingga kredit tidak terpakai. Perubahan kode dan rule dari tim masuk ke Azure hanya lewat pull request yang sudah di-approve.
+
+```mermaid
+flowchart LR
+    subgraph GH["GitHub"]
+        PR["Pull Request anggota<br/>rules/ · worker/ · src/nfp/"]
+        GA["GitHub Actions<br/>rules.yml · worker.yml"]
+        PR -- "approve CODEOWNERS<br/>+ merge ke main" --> GA
+    end
+    GHCR["GHCR (private)<br/>ghcr.io/atoktajuddin/nfp:sha-commit"]
+
+    subgraph AZID["Azure · Indonesia Central (data)"]
+        subgraph RGE["rg-nfp-evidence"]
+            EV["Blob evidence<br/>immutable 20 hari (WORM)"]
+            EG["Event Grid<br/>BlobCreated"]
+            Q["Storage Queue<br/>nfp-jobs"]
+            CS["Blob cases<br/>hasil per kasus + _config/"]
+        end
+        LOG["Log Analytics log-nfp<br/>(rg-nfp-app)"]
+    end
+    subgraph AZEA["Azure · East Asia (compute, rg-nfp-app)"]
+        JOB["Container Apps Job job-nfp<br/>env cae-nfp-wp · Debian slim<br/>Zeek+JA4 · tshark · 2 vCPU / 4 GiB<br/>scale-to-zero"]
+    end
+
+    AN["Analis"] -- "unggah evidence/case-id/file.pcap" --> EV
+    EV --> EG --> Q
+    Q -- "KEDA polling 60 dtk" --> JOB
+    JOB -- "baca (read-only)" --> EV
+    JOB -- "tulis hasil" --> CS
+    JOB -. "log" .-> LOG
+    GA -- "build + push" --> GHCR
+    GHCR -- "pull image" --> JOB
+    GA -- "OIDC: upload rules" --> CS
+    GA -- "OIDC: update image" --> JOB
+```
+
+### Sumber daya (Terraform, folder `infra/`)
+
+Semua resource berada di `var.location` (Indonesia Central), **kecuali** environment dan job Container Apps yang memakai `var.compute_location` (East Asia). Pembuatan environment baru di Indonesia Central ditolak Azure dengan `ManagedEnvironmentCapacityError` karena kapasitas region penuh. Bukti tetap disimpan di Indonesia Central. Worker hanya memprosesnya dari East Asia.
+
+| Resource Group | Nama | Fungsi |
+|---|---|---|
+| `rg-nfp-evidence` | Storage account (`var.storage_account_name`) | Container `evidence` (bukti asli, immutability 20 hari, tidak bisa dihapus/diubah), `cases` (hasil), queue `nfp-jobs` |
+| `rg-nfp-evidence` | `egt-nfp` (Event Grid system topic) | Event `BlobCreated` di `evidence/`, diteruskan ke queue `nfp-jobs` |
+| `rg-nfp-app` | `cae-nfp-wp` | Container Apps Environment di **East Asia**, mode Workload Profiles (profile `Consumption`) |
+| `rg-nfp-app` | `job-nfp` | Worker event-triggered (East Asia): 1 pesan queue = 1 eksekusi, timeout 30 menit, maks 2 paralel |
+| `rg-nfp-app` | `id-nfp-job` | Identity worker: baca `evidence`, tulis `cases`, proses queue |
+| `rg-nfp-app` | `id-nfp-github` | Identity GitHub Actions (OIDC, hanya branch `main`): tulis `cases/_config/` saja, update image `job-nfp` |
+| `rg-nfp-app` | `log-nfp` | Log Analytics (retensi 30 hari) untuk log eksekusi job |
+| `rg-nfp-tfstate` | storage state | State Terraform (backend `azurerm`), dibuat sekali di awal |
+
+Akses anggota diatur di `infra/access.tf`. Setiap anggota mendapat:
+- **Contributor** di `rg-nfp-app`, untuk memantau eksekusi dan log job.
+- **Reader** di `rg-nfp-evidence`.
+- **Storage Blob Data Contributor** di `evidence`, untuk mengunggah bukti.
+- **Storage Blob Data Reader** di `cases`.
+
+Bukti di `evidence` tetap tidak bisa diubah atau dihapus oleh siapa pun selama masa immutability.
+
+### Menyiapkan infrastruktur (khusus pemegang infra)
+
+Anggota lain **tidak perlu** menjalankan Terraform. Langkah ini hanya untuk pemegang infra (Atha):
+
+```bash
+# Prasyarat: az CLI (az login ke tenant ITS), Terraform >= 1.6, Docker
+cd infra
+cp terraform.tfvars.example terraform.tfvars        # isi subscription, region, nama storage, image, anggota
+# backend.hcl berisi lokasi state (tidak di-commit)
+terraform init -backend-config=backend.hcl
+
+# Token pull GHCR (PAT classic, scope read:packages) hanya lewat env, jangan ditulis ke file
+read -s TF_VAR_ghcr_pull_token && export TF_VAR_ghcr_pull_token
+
+terraform plan -out=nfp.tfplan
+terraform apply nfp.tfplan
+unset TF_VAR_ghcr_pull_token
+
+terraform output github_actions_settings   # nilai untuk Settings → Secrets and variables → Actions
+```
+
+File rahasia (`terraform.tfvars`, `backend.hcl`, `*.tfplan`, `*.tfstate`, `.env*`) sudah tercantum di `.gitignore`.
+
+Setelah apply pertama, ada tiga pengaturan di GitHub:
+1. **Secrets** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` dan **variable** `NFP_STORAGE_ACCOUNT`, diisi dari output di atas.
+2. Package GHCR `nfp` → *Manage Actions access* → tambahkan repo ini dengan role **Write**. Package tetap **private**.
+3. Branch protection `main`: wajib pull request, 1 approval, dan *Require review from Code Owners*.
+
+### Biaya
+
+- Job hanya ditagih selama eksekusi berjalan. Saat tidak ada kasus, biaya compute nol.
+- Setiap subscription juga mendapat jatah gratis Container Apps per bulan (180.000 vCPU-detik dan 360.000 GiB-detik).
+- Biaya tetap yang kecil: blob storage, Log Analytics, dan Event Grid (per operasi).
+- Transfer data antar-region: worker di East Asia mengunduh PCAP dari Indonesia Central, sehingga ada biaya *bandwidth* per GB. Untuk PCAP berukuran puluhan MB, biayanya sangat kecil.
+
 ## Modul dan Kontrak Data
 
 Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain dapat dikembangkan paralel menggunakan fixture uji sebelum integrasi Hari 8.
@@ -68,7 +166,10 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
-Status implementasi pipeline saat ini berada pada tahap desain dan penyiapan skema (Hari 1-2). Paket `src/nfp/` belum diimplementasikan; perintah CLI di bawah mendokumentasikan antarmuka target yang akan diintegrasikan pada Hari 8:
+Status implementasi saat ini:
+- Paket `src/nfp/` belum diimplementasikan.
+- Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
+- Perintah CLI di bawah mendokumentasikan antarmuka target yang akan diintegrasikan pada Hari 8:
 
 ```bash
 # 1. Jalankan pipeline (rencana CLI; default --ai-mode local, fallback otomatis ke off bila Ollama mati)
@@ -100,10 +201,19 @@ Mesin virtual gratis Azure for Students (B1s, B2pts v2, B2ats v2) hanya memiliki
 
 ## Struktur Repositori
 
-Struktur di bawah adalah tata letak target yang dibakukan untuk pengembangan empat domain paralel (direktori `scripts/` dan dokumen proposal sudah tersedia pada repositori saat ini):
+Struktur di bawah adalah tata letak yang dibakukan untuk pengembangan empat domain paralel. Yang **sudah ada**: `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, `docs/`. Sisanya target.
 
 ```text
 network-forensics-fp-kelompok3-fordig/
+  .github/
+    workflows/rules.yml    # PR: validasi rules/  | merge main: upload ke blob cases/_config/
+    workflows/worker.yml   # PR: build + smoke test | merge main: push GHCR + update job-nfp
+    scripts/validate_rules.py
+    CODEOWNERS             # rules/ worker/ infra/ .github/ wajib approve Atha
+  infra/                   # Terraform Azure: storage, Event Grid, queue, job, identity, akses (Atha)
+  rules/                   # Konfigurasi deteksi JSON yang ter-deploy otomatis ke cases/_config/ (Oscaryavat)
+    ja4_watchlist.json     #   watchlist JA4 [{ja4, label}]; ambang detektor & allowlist menyusul di sini
+  worker/                  # Image worker Debian slim: Dockerfile, nfp.py, requirements.txt (Atha)
   src/nfp/
     cli.py                 # Orkestrator CLI: nfp run, verify, ask (Nisrina)
     collect/               # Modul 1: magic, capinfos, salinan kerja, manifest.json (Atha)
@@ -112,15 +222,13 @@ network-forensics-fp-kelompok3-fordig/
     detect/                # Modul 4: 4 detektor aturan -> alerts.json (Oscaryavat)
     report/                # Modul 5: timeline.html luring & report.pdf (Nisrina)
     agent/                 # Lapisan 5b: 5 tool read-only, ReAct loop, Citation Verifier (Arya)
-  configs/                 # detectors.yaml, allowlist.yaml
   schemas/                 # Skema JSON kontrak antarmodul & fixture uji
   tests/
     unit/                  # Uji unit tiap modul
     eval/                  # Generator PCAP sintetis & evaluasi answer_key.yaml (Oscaryavat)
   scripts/
     build_proposal_pdf.py  # Skrip pembangkit PDF rencana proyek akhir
-  docs/                    # Ringkasan teknis satu halaman per domain modul
-  Dockerfile               # Lingkungan seragam: Python 3.11+, Zeek, tshark, capinfos (Atha)
+  docs/                    # Ringkasan teknis satu halaman per domain modul, diagram arsitektur
 ```
 
 ## Tim Penyusun (Kelompok 3)
@@ -129,12 +237,76 @@ Beban implementasi dan pengujian dibagi merata (~25% per anggota) ke dalam empat
 
 | No. | Nama Lengkap | NRP | Domain Modul (~25% Beban) | Peran Telaah Silang |
 |---|---|---|---|---|
-| 1 | Mochammad Atha Tajuddin | `5027241093` | Modul 1 (Collect) & Modul 3 (Extract): `src/nfp/collect/`, `src/nfp/extract/`, `Dockerfile` | Menelaah Modul 4 (Detect & Evaluasi Ground Truth) |
-| 2 | Oscaryavat Viryavan | `5027241053` | Modul 4 (Detect) & Evaluasi Ground Truth: `src/nfp/detect/`, `configs/detectors.yaml`, `tests/eval/` | Menelaah Lapisan 5b (Forensic Triage Agent) |
+| 1 | Mochammad Atha Tajuddin | `5027241093` | Modul 1 (Collect) & Modul 3 (Extract): `src/nfp/collect/`, `src/nfp/extract/`, `worker/`, `infra/`, `.github/` | Menelaah Modul 4 (Detect & Evaluasi Ground Truth) |
+| 2 | Oscaryavat Viryavan | `5027241053` | Modul 4 (Detect) & Evaluasi Ground Truth: `src/nfp/detect/`, `rules/`, `tests/eval/` | Menelaah Lapisan 5b (Forensic Triage Agent) |
 | 3 | Nisrina Atiqah Dwiputri Ridzki | `5027231075` | Modul 2 (Protect), Modul 5 (Report) & CLI: `src/nfp/protect/`, `src/nfp/report/`, `src/nfp/cli.py` | Menelaah Modul 1 & 3 (Collect & Extract) |
 | 4 | Arya Bisma Putra Refman | `5027241036` | Lapisan 5b (Forensic Triage Agent & Citation Verifier): `src/nfp/agent/`, `nfp ask` | Menelaah Modul 2 & 5 (Protect & Report) |
 
 Alokasi di atas merupakan pembagian awal Kelompok 3 pada tahap perencanaan dan dapat disesuaikan berdasarkan kesepakatan tim sebelum pembekuan implementasi.
+
+## Alur Kerja Tim
+
+Semua perubahan masuk lewat **pull request**. Tidak ada yang push langsung ke `main`, dan tidak ada yang mengubah Azure secara manual. Jejak PR (siapa mengubah apa, siapa yang menyetujui, kapan ter-deploy) menjadi bagian dari traceability proyek.
+
+### Langkah umum
+
+```bash
+git switch main && git pull
+git switch -c feat/m4-detect-ja4-rule      # nama branch: feat/<modul>-<ringkas>
+# ... edit file di folder domain masing-masing ...
+git add <file> && git commit -m "detect: tambah watchlist JA4 Cobalt Strike"
+git push -u origin feat/m4-detect-ja4-rule
+# buka Pull Request ke main di GitHub, lalu minta review sesuai tabel telaah silang di atas
+```
+
+Anggota perlu ditambahkan sebagai *collaborator* (Write) agar bisa membuat branch di repo ini.
+
+### Di folder mana saya bekerja, dan apa yang terjadi setelah merge?
+
+| Folder | Pemilik | Isi | Saat PR dibuka | Setelah PR di-approve & merge |
+|---|---|---|---|---|
+| `rules/` | Oscaryavat | Rule deteksi JSON (`ja4_watchlist.json`, ambang & allowlist menyusul). Format: [rules/README.md](./rules/README.md) | Format divalidasi otomatis | Ter-upload ke `cases/_config/` dan langsung dipakai kasus berikutnya, tanpa build ulang (approve: Atha) |
+| `worker/` | Atha | `Dockerfile`, `nfp.py`, `requirements.txt` | Image di-build + smoke test (Zeek/JA4, tshark, Python) | Image `sha-<commit>` di-push ke GHCR dan `job-nfp` otomatis memakai image baru (approve: Atha) |
+| `infra/` | Atha | Terraform | Tidak ada workflow | Dijalankan manual oleh Atha (`terraform plan` / `apply`) |
+| `src/nfp/<modul>/` | Sesuai tabel tim | Kode modul 1–5 & Lapisan 5b | Review rekan sesuai telaah silang | Belum ter-deploy otomatis; diintegrasikan ke image worker pada tahap integrasi |
+
+### Menguji lokal sebelum PR
+
+Image worker identik dengan yang berjalan di Azure. Package-nya **private**: minta Atha menambahkan akun GitHub-mu di *Package settings → Manage access*, lalu login dengan PAT classic (`read:packages`):
+
+```bash
+echo "$GHCR_PAT" | docker login ghcr.io -u <username-github> --password-stdin
+
+# jalankan analisis pada pcap lokal, memakai rule dari repo
+docker run --rm -v "$PWD":/data ghcr.io/atoktajuddin/nfp:<tag> \
+  run /data/sample.pcap --case demo --out /data/out \
+  --watchlist /data/rules/ja4_watchlist.json --no-tsa
+
+# masuk ke shell image (setara docker exec -it)
+docker run --rm -it -v "$PWD":/data --entrypoint bash ghcr.io/atoktajuddin/nfp:<tag>
+
+# validasi rules sebelum PR
+python3 .github/scripts/validate_rules.py rules
+```
+
+### Menguji di cloud dan memantau pipeline
+
+Pengujian di cloud hanya untuk validasi akhir. Setiap berkas di `evidence` **tidak bisa dihapus selama 20 hari**.
+
+```bash
+# unggah bukti, otomatis memicu job dalam ±1-2 menit
+az storage blob upload --auth-mode login --account-name <storage> -c evidence \
+  -f sample.pcap -n <case-id>/sample.pcap
+
+# status eksekusi & log
+az containerapp job execution list -n job-nfp -g rg-nfp-app -o table
+az containerapp job logs show -n job-nfp -g rg-nfp-app --container nfp --execution <nama-eksekusi> --follow
+
+# hasil
+az storage blob list --auth-mode login --account-name <storage> -c cases --prefix <case-id>/ -o table
+```
+
+Pesan yang gagal lebih dari 3 kali dipindahkan ke `cases/_failed/`. Riwayat dan log setiap eksekusi juga bisa dilihat di Azure Portal: `rg-nfp-app` → `job-nfp` → *Execution history*.
 
 ## Jadwal Pelaksanaan dan Keamanan Data Uji
 
