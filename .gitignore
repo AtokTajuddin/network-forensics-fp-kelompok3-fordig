@@ -24,3 +24,32 @@ Thumbs.db
 .idea/
 .agents/
 .claude/
+
+# Terraform: state, plan, provider cache, dan nilai rahasia (subscription, tenant, email anggota)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+backend.hcl
+!backend.hcl.example
+
+# Env lokal dan backup config
+.env
+.env.*
+!.env.example
+*.bak.*
+
+# Catatan internal tim (tidak di-push)
+notes/
