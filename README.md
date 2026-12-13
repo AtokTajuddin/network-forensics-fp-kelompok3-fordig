@@ -167,10 +167,13 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
 Status implementasi saat ini:
-- `src/nfp/protect/` (Modul 2) dan `nfp verify` sudah berjalan, hanya memakai pustaka standar Python. Modul lain di `src/nfp/` belum diimplementasikan.
+- `src/nfp/protect/` (Modul 2) dan `nfp verify` sudah berjalan, hanya memakai pustaka standar Python.
+- `src/nfp/report/` (Modul 5) sudah menghasilkan `timeline.html` dan `report.pdf` lewat `python -m nfp report --case <direktori>` (perlu `pip install -r requirements.txt`).
+- Format `manifest.json`, `hosts.json`, `alerts.json`, dan `agent_findings.json` yang dibaca Modul 5 masih usulan. Contohnya ada di `tests/fixtures/kasus_contoh/`.
+- Modul lain di `src/nfp/` belum diimplementasikan.
 - Selama belum ada paket instalasi, set `PYTHONPATH=src` sebelum menjalankan `python -m nfp`. Uji unit: `python -m unittest discover -s tests/unit`.
 - Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
-- Selain `nfp verify`, perintah CLI di bawah mendokumentasikan antarmuka target yang akan diintegrasikan pada Hari 8:
+- Selain `nfp verify` dan `nfp report`, perintah CLI di bawah mendokumentasikan antarmuka target yang akan diintegrasikan pada Hari 8:
 
 ```bash
 # 1. Jalankan pipeline (rencana CLI; default --ai-mode local, fallback otomatis ke off bila Ollama mati)

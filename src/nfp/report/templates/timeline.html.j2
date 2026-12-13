@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{# default-src 'none': browser menolak semua muatan dari luar, jadi dasbor pasti luring. #}
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Linimasa {{ case.name }}</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #595959;
+  --grid: #e7e7e7; --axis: #c2c2c2; --accent: #1b64be;
+  --critical: #dc3c3d; --high: #f18a59; --medium: #fbb315; --low: #8a8a8a;
+  --good-text: #006c10; --bad-text: #b3261e;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1400px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 28px; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 20px; margin: 0 0 12px; }
+section { background: var(--surface); border: 1px solid var(--grid); border-radius: 8px; padding: 20px; margin-top: 16px; }
+.sub { color: var(--ink-2); font-size: 14px; }
+code { font: 14px/1.5 Consolas, "Cascadia Mono", Menlo, monospace; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+
+.status strong { font-size: 20px; color: var(--good-text); }
+.status.gagal { border: 2px solid var(--bad-text); }
+.status.gagal strong { color: var(--bad-text); }
+.status ul { margin: 8px 0 0; padding-left: 20px; white-space: pre-line; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 20px; margin: 16px 0 0; }
+dt { color: var(--ink-2); }
+dd { margin: 0; min-width: 0; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-top: 24px; }
+.filters label { display: grid; gap: 4px; font-size: 14px; color: var(--ink-2); }
+.filters .sub { padding-bottom: 8px; }
+select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 12px; min-height: 38px; }
+select { max-width: 320px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--ink-2); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 12px; font-size: 14px; color: var(--ink-2); }
+.key { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.critical { background: var(--critical); } .high { background: var(--high); }
+.medium { background: var(--medium); } .low { background: var(--low); }
+.chart { display: grid; grid-template-columns: minmax(90px, 200px) 1fr; }
+.lane-label { padding: 8px 12px 8px 0; font-size: 15px; border-top: 1px solid var(--grid); overflow-wrap: anywhere; }
+.lane { position: relative; border-top: 1px solid var(--grid); min-height: 40px; }
+.gridline { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
+.mark { position: absolute; height: 24px; min-width: 24px; margin-left: -6px; padding: 5px 6px; }
+.mark i { display: block; height: 14px; border-radius: 4px; box-shadow: 0 0 0 2px var(--surface); }
+.mark:hover i, .mark:focus i { outline: 2px solid var(--ink); }
+.axis { position: relative; height: 28px; border-top: 1px solid var(--axis); }
+.axis span { position: absolute; top: 4px; transform: translateX(-50%); font-size: 14px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#tip { position: fixed; z-index: 2; max-width: 340px; background: var(--ink); color: #fff; border-radius: 6px; padding: 8px 12px; font-size: 14px; pointer-events: none; white-space: pre-line; overflow-wrap: anywhere; }
+
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 14px; font-weight: 600; color: var(--ink-2); padding: 0 16px 8px 0; white-space: nowrap; }
+td { vertical-align: top; border-top: 1px solid var(--grid); padding: 12px 16px 12px 0; overflow-wrap: anywhere; min-width: 130px; }
+td ul { margin: 0; padding-left: 18px; }
+.time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+tr:target td { background: #e9f2fd; }
+.host { min-width: 200px; }
+.proof { min-width: 300px; }
+.proof code { display: block; max-height: 4.5em; overflow-y: auto; margin-bottom: 6px; }
+@media (max-width: 700px) { .axis span:nth-child(even) { display: none; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Linimasa serangan: {{ case.name }}</h1>
+<div class="sub">Semua waktu dalam UTC. WIB (UTC+7) hanya keterangan tambahan. Dasbor dibuat {{ created|utc }} UTC.</div>
+
+<section class="status {{ case.integrity.status|lower }}">
+  <strong>Integritas bukti: {{ case.integrity.status }}</strong>
+  <div class="sub">Diperiksa saat dasbor dibuat. Untuk memeriksa ulang: <code>python -m nfp verify</code></div>
+  {% if case.integrity.problems %}
+  <ul>{% for p in case.integrity.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+  {% endif %}
+  <dl>
+    {% for e in case.evidence %}
+    <dt>Bukti{{ " (" ~ e.detail ~ ")" if e.detail else "" }}</dt><dd>{{ e.name }}<br><code>SHA-256 {{ e.sha256 }}</code></dd>
+    {% endfor %}
+    <dt>Format</dt><dd>{{ case.manifest.get("format") or "-" }}, {{ case.manifest.get("packet_count") or "-" }} paket</dd>
+    <dt>Rentang rekaman</dt><dd>{{ case.manifest.get("first_packet_utc") or "-" }} sampai {{ case.manifest.get("last_packet_utc") or "-" }}</dd>
+    <dt>TLS key log</dt><dd>{{ case.manifest.get("keylog_status") or "-" }}</dd>
+  </dl>
+</section>
+
+{% if not case.alerts %}
+<section><h2>Tidak ada alert</h2>Modul Detect tidak menemukan aktivitas yang melewati ambang.</section>
+{% else %}
+<div class="filters">
+  <label>Jenis alert
+    <select id="f-type"><option value="">Semua</option>
+    {% for value, label in types %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+    </select></label>
+  <label>Host
+    <select id="f-host"><option value="">Semua</option>
+    {% for h in alert_hosts %}<option value="{{ h }}">{{ h }}</option>{% endfor %}
+    </select></label>
+  <button type="button" id="f-reset">Hapus filter</button>
+  <span class="sub" id="f-count" aria-live="polite">{{ case.alerts|length }} dari {{ case.alerts|length }} alert</span>
+</div>
+
+<section>
+  <h2>Linimasa alert (UTC)</h2>
+  <div class="legend">
+    {% for s in severities %}<span><i class="key {{ s }}"></i>{{ s }}</span>{% endfor %}
+  </div>
+  <div class="chart">
+    {% for lane in chart.lanes %}
+    <div class="lane-label">{{ lane.label }}</div>
+    <div class="lane" style="height:{{ lane.rows * 24 + 16 }}px">
+      {% for t in chart.ticks %}<div class="gridline" style="left:{{ t.left|round(3) }}%"></div>{% endfor %}
+      {% for m in lane.marks %}
+      <a class="mark" href="#a{{ m.n }}" data-type="{{ m.alert.type }}" data-hosts="{{ m.alert.hosts|tojson|forceescape }}"
+         style="left:{{ m.left|round(3) }}%;width:calc({{ m.width|round(3) }}% + 12px);top:{{ m.row * 24 + 8 }}px"
+         aria-label="{{ m.alert.start|utc }} sampai {{ m.alert.end|utc }} UTC. {{ m.alert.label }}, {{ m.alert.severity }}. {{ m.alert.src }} ke {{ m.alert.dst }}"
+         data-tip="{{ m.alert.start|utc }} UTC
+sampai {{ m.alert.end|utc }} UTC
+{{ m.alert.label }} ({{ m.alert.severity }})
+{{ m.alert.src }} → {{ m.alert.dst }}"><i class="{{ m.alert.severity }}"></i></a>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    <div></div>
+    <div class="axis">{% for t in chart.ticks %}<span style="left:{{ t.left|round(3) }}%">{{ t.label }}</span>{% endfor %}</div>
+  </div>
+</section>
+
+<section>
+  <h2>Temuan dan bukti</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Waktu</th><th>Temuan</th><th>Host</th><th>Alasan</th><th>Bukti paket</th></tr></thead>
+    <tbody>
+    {% for a in case.alerts %}
+    <tr id="a{{ loop.index }}" data-type="{{ a.type }}" data-hosts="{{ a.hosts|tojson|forceescape }}">
+      <td class="time">{{ a.start|utc }} UTC
+        {% if a.end != a.start %}<br>sampai {{ a.end|utc }}{% endif %}
+        <div class="sub">{{ a.start|wib }} WIB</div></td>
+      <td><b>{{ a.label }}</b>
+        <div><i class="key {{ a.severity }}"></i>{{ a.severity }}{% if a.score is not none %}, skor {{ a.score }}{% endif %}</div>
+        <div class="sub">{{ a.alert_id }}{% for t in a.attack %} · {{ t }}{% endfor %}</div></td>
+      <td class="host">{{ a.src }}<br>→ {{ a.dst }}</td>
+      <td><ul>{% for r in a.reasons %}<li>{{ r }}</li>{% endfor %}</ul></td>
+      <td class="proof">
+        {% if a.filter %}<code>{{ a.filter }}</code><button type="button" class="copy">Salin filter Wireshark</button>
+        {% else %}Tidak ada nomor paket{% endif %}
+        <div class="sub">uid Zeek: {{ a.zeek_uid|join(", ") or "-" }}</div></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
+
+<section>
+  <h2>Profil host</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>IP</th><th>Nama host</th><th>MAC</th><th>Peran</th><th>Alert</th><th>User-Agent</th></tr></thead>
+    <tbody>
+    {% for h in case.hosts %}
+    <tr data-host="{{ h.ip }}">
+      <td>{{ h.ip }}{% if h.affected %}<div class="sub">muncul di alert</div>{% endif %}</td>
+      <td>{{ h.hostname or "-" }}</td><td>{{ h.mac or "-" }}</td><td>{{ h.role or "-" }}</td><td>{{ h.alerts }}</td>
+      <td>{% for u in h.user_agents %}<div>{{ u }}</div>{% else %}-{% endfor %}</td>
+    </tr>
+    {% else %}<tr><td colspan="6">hosts.json kosong</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+</main>
+<div id="tip" hidden></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const all = sel => [...document.querySelectorAll(sel)];
+
+// Filter: grafik, tabel temuan, dan profil host selalu memakai pilihan yang sama.
+function applyFilter() {
+  const type = $("f-type").value, host = $("f-host").value;
+  for (const el of all("[data-type]"))
+    el.hidden = (type && el.dataset.type !== type) || (host && !JSON.parse(el.dataset.hosts).includes(host));
+  for (const el of all("[data-host]")) el.hidden = host && el.dataset.host !== host;
+  const rows = all("tr[data-type]");
+  $("f-count").textContent = `${rows.filter(r => !r.hidden).length} dari ${rows.length} alert`;
+}
+if ($("f-type")) {
+  $("f-type").onchange = $("f-host").onchange = applyFilter;
+  $("f-reset").onclick = () => { $("f-type").value = $("f-host").value = ""; applyFilter(); };
+  applyFilter();  // sebagian browser mengingat pilihan lama saat halaman dimuat ulang
+}
+
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {
+    const t = document.createElement("textarea");  // cadangan bila izin clipboard ditolak
+    t.value = text; document.body.append(t); t.select();
+    const ok = document.execCommand("copy"); t.remove(); return ok;
+  }
+}
+for (const b of all(".copy")) b.onclick = async () => {
+  const ok = await copy(b.previousElementSibling.textContent);
+  b.textContent = ok ? "Tersalin" : "Gagal, salin manual";
+  setTimeout(() => { b.textContent = "Salin filter Wireshark"; }, 1500);
+};
+
+// Tooltip: textContent, bukan innerHTML, karena isinya berasal dari pcap.
+const tip = $("tip");
+for (const m of all(".mark")) {
+  const show = () => {
+    tip.textContent = m.dataset.tip; tip.hidden = false;
+    const r = m.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + "px";
+    tip.style.top = (r.top > h + 12 ? r.top - h - 4 : r.bottom + 4) + "px";
+  };
+  m.onpointerenter = m.onfocus = show;
+  m.onpointerleave = m.onblur = () => { tip.hidden = true; };
+}
+</script>
+</body>
+</html>
