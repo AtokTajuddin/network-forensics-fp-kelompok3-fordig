@@ -318,14 +318,14 @@ Pesan yang gagal lebih dari 3 kali dipindahkan ke `cases/_failed/`. Riwayat dan 
 
 ### Workbench
 
-Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Isinya identik dengan worker. Pakai workbench untuk **membuktikan** hasil pipeline (`wb verify`), **mereproduksi** kasus (`wb replay`), dan **memantau** eksekusi (`wb status`, `wb logs`). Workbench juga dipakai saat demo. Keputusan desainnya ada di [ADR-0004](docs/adr/0004-workbench-on-demand-aci.md).
+Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Isinya identik dengan worker. Pakai workbench untuk **menguji rule** sebelum PR (`wb rules`), **membuktikan** hasil pipeline (`wb verify`), **mereproduksi** kasus (`wb replay`), dan **memantau** eksekusi (`wb status`, `wb logs`). Workbench juga dipakai saat demo. Keputusan desainnya ada di [ADR-0004](docs/adr/0004-workbench-on-demand-aci.md).
 
 1. Start lewat Portal (`rg-nfp-app` → `wb-<nama>` → **Start**), `az container start -g rg-nfp-app -n wb-<nama>`, atau GitHub *Actions* → **workbench** → *Run workflow*.
 2. Masuk lewat Portal → *Containers* → *Connect* → **`/bin/bash`**, atau `az container exec -g rg-nfp-app -n wb-<nama> --exec-command /bin/bash`.
 3. Ketik `wb` untuk daftar perintah.
 4. Tidak perlu dimatikan. Workbench berhenti sendiri setelah 20 menit tanpa aktivitas terminal/CPU, walaupun terminal masih terbuka (maks 4 jam). Workbench tetap Stopped sampai di-Start manual lagi. Setiap sesi bash direkam ke `cases/_workbench/<nama>/audit/` (hash chain), dan folder `/work` disimpan lalu dipulihkan di Start berikutnya.
 
-Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi. Kode dan rule tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
+Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi maupun rule aktif. Rule **diuji** di workbench lalu **dipasang** lewat PR. Kode juga tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
 
 ## Jadwal Pelaksanaan dan Keamanan Data Uji
 

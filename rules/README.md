@@ -16,6 +16,20 @@ baru, tanpa build ulang image.
 
    Kedua blob diberi metadata `git_commit`, `git_actor`, dan `workflow_run`.
 
+## Menguji rule sebelum PR (workbench)
+
+Di workbench, rule bisa diuji pada PCAP sungguhan memakai Zeek/JA4 dan `nfp.py` yang sama dengan pipeline. Validatornya juga sama dengan CI.
+
+```bash
+wb rules pull                      # rule aktif -> /work/rules/
+nano /work/rules/ja4_watchlist.json
+wb rules check                     # validasi (sama dengan workflow rules)
+wb rules test --case <kasus>       # deteksi BARU / HILANG / SAMA vs rule aktif
+wb rules diff                      # ringkasan untuk deskripsi PR
+```
+
+Panduan lengkap, termasuk cara mengajukan PR lewat editor web GitHub, ada di [worker/workbench/README.md](../worker/workbench/README.md#a-membuat-dan-menguji-rule).
+
 ## `ja4_watchlist.json`
 
 Daftar fingerprint JA4 yang dianggap mencurigakan. Dipakai detector `ja4_watchlist`.
