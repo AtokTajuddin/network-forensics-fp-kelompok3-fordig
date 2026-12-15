@@ -8,7 +8,7 @@ Catatan keputusan arsitektur Network Forensics Pipeline. Setiap ADR mencatat **k
 | [0002](./0002-deploy-github-actions-oidc-managed-identity.md) | Deploy otomatis lewat GitHub Actions dengan OIDC + Managed Identity | Diterima | 2026-12-12 |
 | [0003](./0003-region-compute-east-asia.md) | Compute Container Apps di East Asia, data tetap di Indonesia Central | Diterima | 2026-12-13 |
 | [0004](./0004-workbench-on-demand-aci.md) | Workbench on-demand berbasis Azure Container Instances | Diterima, menunggu uji penerimaan; sebagian diubah oleh 0005 | 2026-12-15 |
-| [0005](./0005-workbench-custom-role-tanpa-delete.md) | Custom role tulis-tanpa-hapus untuk workbench, state `.tar.gz` | Diusulkan | 2026-12-15 |
+| [0005](./0005-workbench-custom-role-tanpa-delete.md) | Custom role tulis-tanpa-hapus, state `.tar.gz`, ukuran 1 vCPU, definisi idle workbench | Diusulkan | 2026-12-15 |
 
 ## Aturan
 

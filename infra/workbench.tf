@@ -20,6 +20,17 @@ variable "workbench_image" {
   type    = string
   default = "ghcr.io/atoktajuddin/nfp-workbench:main"
 }
+# Kuota ACI StandardCores = 6 per region (subscription Students, dicek 2026-12-15).
+# 1 vCPU x 4 anggota = 4 core, jadi keempat workbench bisa menyala bersamaan.
+# 2 vCPU membuat start ke-4 gagal (ContainerGroupQuotaReached).
+variable "workbench_cpu" {
+  type    = number
+  default = 1
+}
+variable "workbench_memory_gb" {
+  type    = number
+  default = 4
+}
 variable "workbench_idle_minutes" {
   type    = number
   default = 20
@@ -139,8 +150,8 @@ resource "azurerm_container_group" "wb" {
   container {
     name   = "workbench"
     image  = var.workbench_image
-    cpu    = 2
-    memory = 4
+    cpu    = var.workbench_cpu
+    memory = var.workbench_memory_gb
     environment_variables = {
       WB_MEMBER           = each.key
       WB_IMAGE            = var.workbench_image

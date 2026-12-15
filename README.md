@@ -102,7 +102,7 @@ Semua resource berada di `var.location` (Indonesia Central), **kecuali** environ
 | `rg-nfp-app` | `id-nfp-job` | Identity worker: baca `evidence`, tulis `cases`, proses queue |
 | `rg-nfp-app` | `id-nfp-github` | Identity GitHub Actions (OIDC, hanya branch `main`): tulis `cases/_config/` saja, update image `job-nfp` |
 | `rg-nfp-app` | `log-nfp` | Log Analytics (retensi 30 hari) untuk log eksekusi job dan log watchdog workbench |
-| `rg-nfp-app` | `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` | Workbench on-demand (ACI, Indonesia Central, 2 vCPU / 4 GiB): Stopped saat tidak dipakai. Lihat [Workbench](#workbench) |
+| `rg-nfp-app` | `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` | Workbench on-demand (ACI, Indonesia Central, 1 vCPU / 4 GiB): Stopped saat tidak dipakai. Lihat [Workbench](#workbench) |
 | `rg-nfp-app` | `id-nfp-workbench` | Identity workbench: upload `evidence` & tulis `cases/_workbench/` **tanpa delete** (custom role), baca `cases`, queue, eksekusi job, log |
 | `rg-nfp-tfstate` | storage state | State Terraform (backend `azurerm`), dibuat sekali di awal |
 
@@ -147,7 +147,7 @@ Setelah apply pertama, ada tiga pengaturan di GitHub:
 - Job hanya ditagih selama eksekusi berjalan. Saat tidak ada kasus, biaya compute nol.
 - Setiap subscription juga mendapat jatah gratis Container Apps per bulan (180.000 vCPU-detik dan 360.000 GiB-detik).
 - Biaya tetap yang kecil: blob storage, Log Analytics, dan Event Grid (per operasi).
-- Workbench (ACI) **tidak** mendapat jatah gratis: ±US$0,10 per jam selama Running (2 vCPU / 4 GiB, perkiraan harga Linux; cek kalkulator Azure untuk Indonesia Central), maksimum ±US$0,40 per sesi karena batas 4 jam. Saat Stopped, biayanya nol.
+- Workbench (ACI) **tidak** mendapat jatah gratis: ±US$0,06 per jam selama Running (1 vCPU / 4 GiB, perkiraan harga Linux; cek kalkulator Azure untuk Indonesia Central), maksimum ±US$0,25 per sesi karena batas 4 jam. Saat Stopped, biayanya nol.
 - Transfer data antar-region: worker di East Asia mengunduh PCAP dari Indonesia Central, sehingga ada biaya *bandwidth* per GB. Untuk PCAP berukuran puluhan MB, biayanya sangat kecil.
 
 ## Modul dan Kontrak Data
@@ -323,7 +323,7 @@ Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Is
 1. Start lewat Portal (`rg-nfp-app` → `wb-<nama>` → **Start**), `az container start -g rg-nfp-app -n wb-<nama>`, atau GitHub *Actions* → **workbench** → *Run workflow*.
 2. Masuk lewat Portal → *Containers* → *Connect* → **`/bin/bash`**, atau `az container exec -g rg-nfp-app -n wb-<nama> --exec-command /bin/bash`.
 3. Ketik `wb` untuk daftar perintah.
-4. Tidak perlu dimatikan. Workbench berhenti sendiri setelah idle 20 menit (maks 4 jam). Setiap sesi bash direkam ke `cases/_workbench/<nama>/audit/` (hash chain), dan folder `/work` disimpan lalu dipulihkan di Start berikutnya.
+4. Tidak perlu dimatikan. Workbench berhenti sendiri setelah 20 menit tanpa aktivitas terminal/CPU, walaupun terminal masih terbuka (maks 4 jam). Workbench tetap Stopped sampai di-Start manual lagi. Setiap sesi bash direkam ke `cases/_workbench/<nama>/audit/` (hash chain), dan folder `/work` disimpan lalu dipulihkan di Start berikutnya.
 
 Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi. Kode dan rule tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
 
