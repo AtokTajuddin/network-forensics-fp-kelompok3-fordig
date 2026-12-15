@@ -447,7 +447,52 @@ def rules_test(d: Path, a):
     removed = sum(1 for k in old if k not in new)
     print(f"\nRINGKASAN: {added} deteksi baru, {removed} hilang, "
           f"{sum(1 for k in new if k in old)} sama.")
-    print("Kalau sudah sesuai: wb rules diff, lalu ajukan isi file ke rules/ lewat PR (lihat README).")
+    print("Kalau sudah sesuai: wb rules push (langsung aktif), atau ajukan lewat PR ke rules/.")
+
+
+def describe_origin(m: dict) -> str:
+    """Asal versi rule aktif, dari metadata blob (workflow GitHub atau wb rules push)."""
+    if m.get("source") == "workbench":
+        return f"dari workbench {m.get('wb_member', '?')}, {m.get('pushed_at', '?')}"
+    if m.get("git_commit"):
+        return f"dari GitHub: commit {m['git_commit'][:7]}, oleh {m.get('git_actor', '?')}"
+    return "asal tidak tercatat"
+
+
+def rules_push(d: Path, yes: bool):
+    """Pasang draft sebagai rule aktif (ADR-0006). Terakhir menang: merge PR rules berikutnya menimpanya."""
+    if rules_check(d) != 0:
+        raise SystemExit("push dibatalkan: perbaiki dulu rule yang GAGAL validasi")
+    print()
+    if rules_diff(d) == 0:
+        print("tidak ada yang perlu di-push")
+        return
+    cases, act = c.store("cases"), active_rules()
+    changed = []
+    for f in sorted(d.glob("*.json")):
+        old = cases.get(act[f.name]) if f.name in act else None
+        if f.read_bytes() != old:
+            changed.append((f, old))
+    print(f"\nAKAN MENGUBAH RULE AKTIF pipeline: {', '.join(f.name for f, _ in changed)}")
+    print("  - kasus yang diproses setelah ini langsung memakai rule baru;")
+    print("  - file yang tidak ada di draft TIDAK dihapus dari _config/;")
+    print("  - merge PR rules/ berikutnya di GitHub akan MENIMPA perubahan ini (terakhir menang).")
+    if not yes and input("lanjut push? [y/N] ").strip().lower() != "y":
+        raise SystemExit("dibatalkan")
+    ts = c.stamp()
+    hist = f"_config/_history/wb-{ts}-{c.MEMBER}"
+    session = Path(os.environ.get("WB_SDIR", "")).name or "tanpa-rekaman"
+    for f, old in changed:
+        data = f.read_bytes()
+        meta = {"source": "workbench", "wb_member": c.MEMBER, "wb_session": session,
+                "wb_commit": os.environ.get("WB_GIT_COMMIT", "unknown"), "pushed_at": c.now_iso(),
+                "sha256": c.sha256_bytes(data),
+                "previous_sha256": c.sha256_bytes(old) if old is not None else "none"}
+        cases.put(f"{hist}/{f.name}", data, metadata=meta)   # arsip dulu, baru versi aktif
+        cases.put(f"_config/{f.name}", data, metadata=meta)
+        ok(f"_config/{f.name}  (sha256 {meta['sha256'][:12]}…, arsip {hist}/)")
+    print("\nselesai. Sesi terminal ini ikut terekam sebagai jejak audit perubahan.")
+    print("Disarankan: samakan rules/ di repo GitHub lewat PR agar merge berikutnya tidak menimpa.")
 
 
 def cmd_rules(a):
@@ -464,12 +509,12 @@ def cmd_rules(a):
                 info(f"{dest} berisi draft yang berbeda; tidak ditimpa (pakai --force untuk menimpa)")
                 continue
             dest.write_bytes(data)
-            m = cases.meta(blob)
-            print(f"  {dest}  <- _config/{name}  (commit {m.get('git_commit', '?')[:7]}, "
-                  f"oleh {m.get('git_actor', '?')})")
+            print(f"  {dest}  <- _config/{name}  ({describe_origin(cases.meta(blob))})")
         print("edit dengan nano/vim, lalu: wb rules check  |  wb rules test --case <kasus>")
     elif a.action == "check":
         sys.exit(rules_check(d))
+    elif a.action == "push":
+        rules_push(d, a.yes)
     elif a.action == "diff":
         rules_diff(d)
     else:
@@ -561,13 +606,14 @@ def main(argv=None):
         s.add_argument("--pcap", help="mode lokal: file PCAP bukti")
         if name == "replay":
             s.add_argument("--watchlist", help="watchlist JA4 (default: cases/_config)")
-    s = sp.add_parser("rules", help="ambil, validasi, bandingkan, dan tes rule deteksi (deploy tetap lewat PR)")
-    s.add_argument("action", choices=["pull", "check", "diff", "test"])
+    s = sp.add_parser("rules", help="ambil, validasi, bandingkan, tes, dan pasang rule deteksi")
+    s.add_argument("action", choices=["pull", "check", "diff", "test", "push"])
     s.add_argument("--dir", default=RULES_DIR, help=f"folder draft rule (default {RULES_DIR})")
     s.add_argument("--case", help="test: pakai PCAP bukti kasus ini")
     s.add_argument("--sha", help="test: SHA-256 PCAP kalau kasus punya lebih dari satu")
     s.add_argument("--pcap", help="test: pakai file PCAP lokal")
     s.add_argument("--force", action="store_true", help="pull: timpa draft yang berbeda")
+    s.add_argument("-y", "--yes", action="store_true", help="push: tanpa konfirmasi")
     s = sp.add_parser("stop", help="hentikan workbench sekarang (audit + /work disimpan dulu)")
     s.add_argument("-y", "--yes", action="store_true", help="tanpa konfirmasi")
     s = sp.add_parser("state", help="snapshot folder /work")
