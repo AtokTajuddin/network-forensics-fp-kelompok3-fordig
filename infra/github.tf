@@ -10,6 +10,19 @@ variable "github_repo" {
   description = "owner/repo persis seperti di URL GitHub (subject OIDC peka huruf besar-kecil)"
 }
 
+# GitHub kini menyertakan ID numerik owner & repo di subject OIDC:
+#   repo:<owner>@<owner_id>/<repo>@<repo_id>:ref:refs/heads/main
+# (terlihat di error AADSTS700213, 2026-12-13). ID ini publik, bukan rahasia:
+#   curl -s https://api.github.com/repos/<owner>/<repo> | jq '.owner.id, .id'
+variable "github_owner_id" {
+  type    = number
+  default = 179892140
+}
+variable "github_repo_id" {
+  type    = number
+  default = 1486407869
+}
+
 resource "azurerm_user_assigned_identity" "github" {
   name                = "id-nfp-github"
   resource_group_name = azurerm_resource_group.app.name
@@ -23,7 +36,7 @@ resource "azurerm_federated_identity_credential" "github_main" {
   user_assigned_identity_id = azurerm_user_assigned_identity.github.id
   audience                  = ["api://AzureADTokenExchange"]
   issuer                    = "https://token.actions.githubusercontent.com"
-  subject                   = "repo:${var.github_repo}:ref:refs/heads/main"
+  subject                   = "repo:${split("/", var.github_repo)[0]}@${var.github_owner_id}/${split("/", var.github_repo)[1]}@${var.github_repo_id}:ref:refs/heads/main"
 }
 
 # 1) Rules: tulis/baca blob HANYA di bawah cases/_config/ (ABAC condition).
