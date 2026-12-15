@@ -6,7 +6,7 @@ Dokumen perencanaan lengkap tersedia pada [Rencana Proyek Akhir Network Forensic
 
 ## Arsitektur Sistem
 
-Arsitektur terbagi dua lapis: **arsitektur logis** (modul forensik di bawah) dan **deployment Azure** yang sudah terpasang (lihat [Deployment Azure](#deployment-azure)). Gambar [rancangan target awal](./docs/azure-architecture.png) masih memuat portal Container Apps dan VM uji. Keduanya belum dibangun.
+Arsitektur terbagi dua lapis: **arsitektur logis** (modul forensik di bawah) dan **deployment Azure** yang sudah terpasang (lihat [Deployment Azure](#deployment-azure)). Gambar [rancangan target awal](./docs/azure-architecture.png) masih memuat portal Container Apps dan VM uji. Keduanya belum dibangun. Alasan di balik setiap keputusan arsitektur dicatat di [Architecture Decision Records](./docs/adr/README.md).
 
 Sistem memisahkan lapisan inti deterministik (Zona A) dari lapisan agen triase opsional (Zona B). Modul 1 sampai 5 berjalan penuh secara luring tanpa ketergantungan internet maupun model bahasa. Lapisan 5b hanya membaca artefak hasil ekstraksi dan deteksi secara read-only untuk menyusun korelasi kill-chain MITRE ATT&CK serta tanya jawab forensik interaktif.
 
@@ -229,6 +229,7 @@ network-forensics-fp-kelompok3-fordig/
   scripts/
     build_proposal_pdf.py  # Skrip pembangkit PDF rencana proyek akhir
   docs/                    # Ringkasan teknis satu halaman per domain modul, diagram arsitektur
+    adr/                   # Architecture Decision Records (keputusan desain + alasannya)
 ```
 
 ## Tim Penyusun (Kelompok 3)
