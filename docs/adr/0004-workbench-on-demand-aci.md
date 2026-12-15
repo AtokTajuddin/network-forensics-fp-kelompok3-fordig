@@ -1,6 +1,6 @@
 # ADR-0004: Workbench on-demand berbasis Azure Container Instances
 
-- **Status:** Diterima (belum diimplementasikan)
+- **Status:** Diterima; implementasi di branch `feat/workbench`, menunggu apply & uji penerimaan. Sebagian diubah oleh [ADR-0005](./0005-workbench-custom-role-tanpa-delete.md) (diusulkan)
 - **Tanggal:** 2026-12-15
 - **Pengambil keputusan:** Atha (pemegang infra), disepakati tim
 

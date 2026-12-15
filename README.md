@@ -101,7 +101,9 @@ Semua resource berada di `var.location` (Indonesia Central), **kecuali** environ
 | `rg-nfp-app` | `job-nfp` | Worker event-triggered (East Asia): 1 pesan queue = 1 eksekusi, timeout 30 menit, maks 2 paralel |
 | `rg-nfp-app` | `id-nfp-job` | Identity worker: baca `evidence`, tulis `cases`, proses queue |
 | `rg-nfp-app` | `id-nfp-github` | Identity GitHub Actions (OIDC, hanya branch `main`): tulis `cases/_config/` saja, update image `job-nfp` |
-| `rg-nfp-app` | `log-nfp` | Log Analytics (retensi 30 hari) untuk log eksekusi job |
+| `rg-nfp-app` | `log-nfp` | Log Analytics (retensi 30 hari) untuk log eksekusi job dan log watchdog workbench |
+| `rg-nfp-app` | `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` | Workbench on-demand (ACI, Indonesia Central, 2 vCPU / 4 GiB): Stopped saat tidak dipakai. Lihat [Workbench](#workbench) |
+| `rg-nfp-app` | `id-nfp-workbench` | Identity workbench: upload `evidence` & tulis `cases/_workbench/` **tanpa delete** (custom role), baca `cases`, queue, eksekusi job, log |
 | `rg-nfp-tfstate` | storage state | State Terraform (backend `azurerm`), dibuat sekali di awal |
 
 Akses anggota diatur di `infra/access.tf`. Setiap anggota mendapat:
@@ -137,7 +139,7 @@ File rahasia (`terraform.tfvars`, `backend.hcl`, `*.tfplan`, `*.tfstate`, `.env*
 
 Setelah apply pertama, ada tiga pengaturan di GitHub:
 1. **Secrets** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` dan **variable** `NFP_STORAGE_ACCOUNT`, diisi dari output di atas.
-2. Package GHCR `nfp` → *Manage Actions access* → tambahkan repo ini dengan role **Write**. Package tetap **private**.
+2. Package GHCR `nfp` → *Manage Actions access* → tambahkan repo ini dengan role **Write**. Package tetap **private**. Package `nfp-workbench` dibuat otomatis oleh workflow `workbench`; pastikan visibilitasnya juga **private**.
 3. Branch protection `main`: wajib pull request, 1 approval, dan *Require review from Code Owners*.
 
 ### Biaya
@@ -145,6 +147,7 @@ Setelah apply pertama, ada tiga pengaturan di GitHub:
 - Job hanya ditagih selama eksekusi berjalan. Saat tidak ada kasus, biaya compute nol.
 - Setiap subscription juga mendapat jatah gratis Container Apps per bulan (180.000 vCPU-detik dan 360.000 GiB-detik).
 - Biaya tetap yang kecil: blob storage, Log Analytics, dan Event Grid (per operasi).
+- Workbench (ACI) **tidak** mendapat jatah gratis: ±US$0,10 per jam selama Running (2 vCPU / 4 GiB, perkiraan harga Linux; cek kalkulator Azure untuk Indonesia Central), maksimum ±US$0,40 per sesi karena batas 4 jam. Saat Stopped, biayanya nol.
 - Transfer data antar-region: worker di East Asia mengunduh PCAP dari Indonesia Central, sehingga ada biaya *bandwidth* per GB. Untuk PCAP berukuran puluhan MB, biayanya sangat kecil.
 
 ## Modul dan Kontrak Data
@@ -208,12 +211,14 @@ network-forensics-fp-kelompok3-fordig/
   .github/
     workflows/rules.yml    # PR: validasi rules/  | merge main: upload ke blob cases/_config/
     workflows/worker.yml   # PR: build + smoke test | merge main: push GHCR + update job-nfp
+    workflows/workbench.yml # PR: build + uji siklus hidup | merge main: push GHCR | manual: start workbench
     scripts/validate_rules.py
     CODEOWNERS             # rules/ worker/ infra/ .github/ wajib approve Atha
   infra/                   # Terraform Azure: storage, Event Grid, queue, job, identity, akses (Atha)
   rules/                   # Konfigurasi deteksi JSON yang ter-deploy otomatis ke cases/_config/ (Oscaryavat)
     ja4_watchlist.json     #   watchlist JA4 [{ja4, label}]; ambang detektor & allowlist menyusul di sini
   worker/                  # Image worker Debian slim: Dockerfile, nfp.py, requirements.txt (Atha)
+    workbench/             #   image workbench: helper wb, watchdog idle/TTL, perekam sesi (Atha)
   src/nfp/
     cli.py                 # Orkestrator CLI: nfp run, verify, ask (Nisrina)
     collect/               # Modul 1: magic, capinfos, salinan kerja, manifest.json (Atha)
@@ -307,7 +312,20 @@ az containerapp job logs show -n job-nfp -g rg-nfp-app --container nfp --executi
 az storage blob list --auth-mode login --account-name <storage> -c cases --prefix <case-id>/ -o table
 ```
 
+Semua langkah di atas juga bisa dijalankan dari workbench dengan perintah yang lebih pendek (`wb submit`, `wb status`, `wb logs`, `wb cases`). Lihat [Workbench](#workbench).
+
 Pesan yang gagal lebih dari 3 kali dipindahkan ke `cases/_failed/`. Riwayat dan log setiap eksekusi juga bisa dilihat di Azure Portal: `rg-nfp-app` → `job-nfp` → *Execution history*.
+
+### Workbench
+
+Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Isinya identik dengan worker. Pakai workbench untuk **membuktikan** hasil pipeline (`wb verify`), **mereproduksi** kasus (`wb replay`), dan **memantau** eksekusi (`wb status`, `wb logs`). Workbench juga dipakai saat demo. Keputusan desainnya ada di [ADR-0004](docs/adr/0004-workbench-on-demand-aci.md).
+
+1. Start lewat Portal (`rg-nfp-app` → `wb-<nama>` → **Start**), `az container start -g rg-nfp-app -n wb-<nama>`, atau GitHub *Actions* → **workbench** → *Run workflow*.
+2. Masuk lewat Portal → *Containers* → *Connect* → **`/bin/bash`**, atau `az container exec -g rg-nfp-app -n wb-<nama> --exec-command /bin/bash`.
+3. Ketik `wb` untuk daftar perintah.
+4. Tidak perlu dimatikan. Workbench berhenti sendiri setelah idle 20 menit (maks 4 jam). Setiap sesi bash direkam ke `cases/_workbench/<nama>/audit/` (hash chain), dan folder `/work` disimpan lalu dipulihkan di Start berikutnya.
+
+Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi. Kode dan rule tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
 
 ## Jadwal Pelaksanaan dan Keamanan Data Uji
 
