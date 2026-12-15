@@ -4,7 +4,10 @@ Terminal on-demand untuk **membuktikan, mereproduksi, dan memantau** hasil pipel
 
 - Setiap anggota punya satu container group ACI: `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` (di `rg-nfp-app`, Indonesia Central).
 - Isinya identik dengan worker `job-nfp` (Zeek + JA4, tshark, `nfp.py`), ditambah helper `wb`.
-- **Mati otomatis** setelah 20 menit tanpa shell aktif, atau setelah 4 jam. Status menjadi *Stopped* dan compute tidak ditagih.
+- **Mati otomatis** setelah 20 menit tanpa aktivitas, atau setelah 4 jam. Status menjadi *Stopped* dan compute tidak ditagih. Workbench **tidak menyala sendiri**: Start lagi secara manual saat dibutuhkan.
+  - *Aktivitas* berarti ketikan atau output di terminal, **atau** proses yang memakai CPU. Misalnya `zeek` yang memproses PCAP besar tanpa output tetap dihitung aktif.
+  - Terminal yang **dibiarkan terbuka tapi diam tetap dianggap idle**.
+  - 5 menit sebelum berhenti muncul peringatan di terminal. Tekan Enter kalau masih dipakai.
 - **Setiap sesi bash direkam** untuk jejak audit. Folder `/work` disimpan dan dipulihkan di Start berikutnya.
 
 ## Menyalakan dan masuk
@@ -84,6 +87,6 @@ docker logs wbt                 # watchdog: audit + state diunggah ke ./wbstore/
 |---|---|
 | `Dockerfile` | `FROM` image worker (`nfp:main`) + venv `/opt/wb/venv` terpisah |
 | `wb.py` | Helper `wb` |
-| `watchdog.py` | PID 1: restore state, deteksi idle/TTL, unggah audit + state, lalu exit |
+| `watchdog.py` | PID 1: restore state, deteksi idle (I/O terminal + CPU) dan TTL, unggah audit + state, lalu exit |
 | `wbcommon.py` | Penyimpanan (blob / folder lokal), hash chain, aturan pengecualian rahasia |
 | `bash.bashrc.wb` | Ditambahkan ke `/etc/bash.bashrc`: membungkus setiap bash interaktif dengan `script` |

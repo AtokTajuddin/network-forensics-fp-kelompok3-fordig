@@ -3,8 +3,11 @@
 
 Siklus hidup:
   start  : restore snapshot /work terakhir milik anggota (kalau ada).
-  jalan  : tiap WB_POLL_SEC detik hitung sesi shell aktif.
-  stop   : idle >= WB_IDLE_MIN menit, umur >= WB_TTL_HOURS jam, atau SIGTERM
+  jalan  : tiap WB_POLL_SEC detik cek aktivitas. AKTIF = ada input/output terminal
+           (rekaman sesi bertambah) ATAU ada proses yang memakai CPU (perintah panjang
+           tanpa output, mis. zeek). Terminal yang terbuka tapi diam TIDAK dihitung aktif.
+  stop   : idle >= WB_IDLE_MIN menit (peringatan di terminal sebelumnya),
+           umur >= WB_TTL_HOURS jam, atau SIGTERM
            -> upload rekaman sesi + manifest + hash chain -> snapshot /work -> exit 0.
 Restart policy ACI = Never, jadi exit 0 membuat container group Stopped (compute tidak ditagih).
 """
@@ -25,7 +28,11 @@ IDLE_SEC = float(os.environ.get("WB_IDLE_MIN", "20")) * 60
 TTL_SEC = float(os.environ.get("WB_TTL_HOURS", "4")) * 3600
 POLL_SEC = float(os.environ.get("WB_POLL_SEC", "30"))
 WARN_BEFORE_TTL = 10 * 60
+WARN_BEFORE_IDLE = min(5 * 60, IDLE_SEC / 4)
+# CPU minimal (detik) dalam satu interval poll agar proses dianggap sedang bekerja.
+CPU_BUSY_SEC = float(os.environ.get("WB_CPU_BUSY_SEC", "0.5"))
 SHELLS = {"bash", "sh", "dash", "script", "zsh"}
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 _stop_reason = None
 
@@ -48,14 +55,58 @@ def shell_pids() -> list:
     return pids
 
 
+def session_ttys() -> set:
+    """Terminal milik bash di dalam rekaman `script` (pesan ikut terekam, tampil sekali)."""
+    ttys = set()
+    for pid in shell_pids():
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "bash":
+                t = os.readlink(f"/proc/{pid}/fd/0")
+                if t.startswith("/dev/pts/"):
+                    ttys.add(t)
+        except OSError:
+            continue
+    return ttys
+
+
 def broadcast(text: str):
-    """Kirim pesan ke semua terminal sesi (seperti `wall`)."""
-    for tty in Path("/dev/pts").glob("[0-9]*"):
+    """Kirim pesan ke semua sesi terminal (seperti `wall`)."""
+    for tty in session_ttys():
         try:
             with open(tty, "w") as f:
                 f.write(f"\r\n*** workbench: {text} ***\r\n")
         except OSError:
             pass
+
+
+def last_terminal_io() -> float:
+    """Waktu (epoch) input/output terminal terakhir: mtime rekaman sesi yang masih berjalan."""
+    latest = 0.0
+    if not c.SESS_DIR.exists():
+        return latest
+    for sdir in c.SESS_DIR.iterdir():
+        if not sdir.is_dir() or (sdir / ".uploaded").exists():
+            continue
+        for name in ("timing.log", "session.log", "bash_history"):
+            try:
+                latest = max(latest, (sdir / name).stat().st_mtime)
+            except OSError:
+                pass
+    return latest
+
+
+def cpu_ticks() -> dict:
+    """Waktu CPU (utime+stime, tick) per proses, kecuali watchdog sendiri."""
+    me, out = os.getpid(), {}
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) in (1, me):
+            continue
+        try:
+            f = (d / "stat").read_text().rsplit(")", 1)[1].split()
+            out[int(d.name)] = int(f[11]) + int(f[12])
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
 
 
 def on_sigterm(signum, frame):
@@ -188,21 +239,39 @@ def main() -> int:
     except Exception as exc:
         log(f"state: restore GAGAL {type(exc).__name__}: {exc}")
 
-    start = last_active = time.monotonic()
-    warned = False
+    # Waktu dinding (epoch) karena dibandingkan dengan mtime file rekaman.
+    start = last_active = time.time()
+    ignore_io_until = 0.0  # pesan watchdog sendiri ikut terekam; jangan dihitung aktivitas
+    prev_cpu = cpu_ticks()
+    warned_ttl = warned_idle = False
     while _stop_reason is None:
-        now = time.monotonic()
-        if shell_pids():
+        now = time.time()
+        io_t = last_terminal_io()
+        if io_t > ignore_io_until and io_t > last_active:
+            last_active = io_t
+        cur_cpu = cpu_ticks()
+        busy = sum(max(0, t - prev_cpu.get(pid, 0)) for pid, t in cur_cpu.items()) / CLK_TCK
+        prev_cpu = cur_cpu
+        if busy >= CPU_BUSY_SEC:
             last_active = now
+        if now - last_active < IDLE_SEC - WARN_BEFORE_IDLE:
+            warned_idle = False
         if now - start >= TTL_SEC:
-            finalize(f"batas waktu {TTL_SEC / 3600:.1f} jam")
+            finalize(f"batas waktu {TTL_SEC / 3600:g} jam")
             return 0
-        if not warned and now - start >= TTL_SEC - WARN_BEFORE_TTL:
-            broadcast(f"workbench berhenti otomatis dalam {WARN_BEFORE_TTL // 60} menit (batas waktu)")
-            warned = True
+        if not warned_ttl and now - start >= TTL_SEC - WARN_BEFORE_TTL:
+            broadcast(f"berhenti otomatis dalam {WARN_BEFORE_TTL / 60:g} menit (batas waktu "
+                      f"{TTL_SEC / 3600:g} jam). Simpan pekerjaan di /work.")
+            ignore_io_until = time.time() + 3
+            warned_ttl = True
         if now - last_active >= IDLE_SEC:
-            finalize(f"idle {IDLE_SEC / 60:.0f} menit")
+            finalize(f"idle {IDLE_SEC / 60:g} menit tanpa aktivitas terminal/CPU")
             return 0
+        if not warned_idle and now - last_active >= IDLE_SEC - WARN_BEFORE_IDLE:
+            broadcast(f"tidak ada aktivitas; berhenti otomatis dalam {WARN_BEFORE_IDLE / 60:g} menit. "
+                      f"Tekan Enter kalau masih dipakai.")
+            ignore_io_until = time.time() + 3
+            warned_idle = True
         # Tidur per detik: SIGTERM (Stop dari Portal) langsung ditangani, bukan setelah POLL_SEC.
         for _ in range(int(POLL_SEC)):
             if _stop_reason:
