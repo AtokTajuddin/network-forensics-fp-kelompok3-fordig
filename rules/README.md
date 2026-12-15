@@ -5,6 +5,11 @@ folder ini di-upload otomatis oleh workflow `.github/workflows/rules.yml` setela
 di-approve dan di-merge ke `main`. Kasus yang diproses setelahnya langsung memakai rule
 baru, tanpa build ulang image.
 
+Rule aktif juga bisa dipasang langsung dari workbench dengan `wb rules push`
+([ADR-0006](../docs/adr/0006-workbench-boleh-mengubah-rule-aktif.md)). **Yang terakhir menang:**
+merge PR di sini menimpa rule yang di-push dari workbench. Jadi setelah push dari workbench,
+samakan isi folder ini lewat PR.
+
 ## Alur
 
 1. Buat branch, lalu edit file di `rules/`.
@@ -16,7 +21,7 @@ baru, tanpa build ulang image.
 
    Kedua blob diberi metadata `git_commit`, `git_actor`, dan `workflow_run`.
 
-## Menguji rule sebelum PR (workbench)
+## Menyiapkan, menguji, dan memasang rule dari workbench
 
 Di workbench, rule bisa diuji pada PCAP sungguhan memakai Zeek/JA4 dan `nfp.py` yang sama dengan pipeline. Validatornya juga sama dengan CI.
 
@@ -25,10 +30,11 @@ wb rules pull                      # rule aktif -> /work/rules/
 nano /work/rules/ja4_watchlist.json
 wb rules check                     # validasi (sama dengan workflow rules)
 wb rules test --case <kasus>       # deteksi BARU / HILANG / SAMA vs rule aktif
-wb rules diff                      # ringkasan untuk deskripsi PR
+wb rules diff                      # ringkasan perubahan
+wb rules push                      # pasang ke cases/_config/ (validasi + konfirmasi)
 ```
 
-Panduan lengkap, termasuk cara mengajukan PR lewat editor web GitHub, ada di [worker/workbench/README.md](../worker/workbench/README.md#a-membuat-dan-menguji-rule).
+Panduan lengkap, termasuk cara menyamakan folder ini lewat editor web GitHub, ada di [worker/workbench/README.md](../worker/workbench/README.md#a-membuat-dan-menguji-rule).
 
 ## `ja4_watchlist.json`
 

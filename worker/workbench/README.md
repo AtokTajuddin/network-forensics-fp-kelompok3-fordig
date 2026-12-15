@@ -1,6 +1,6 @@
 # Workbench nfp
 
-Workbench adalah terminal on-demand di Azure untuk **menguji rule**, **membuktikan** dan **mereproduksi** hasil pipeline, serta **memantau** eksekusi. Keputusan desainnya ada di [ADR-0004](../../docs/adr/0004-workbench-on-demand-aci.md) dan [ADR-0005](../../docs/adr/0005-workbench-custom-role-tanpa-delete.md).
+Workbench adalah terminal on-demand di Azure untuk **menyiapkan, menguji, dan memasang rule**, **membuktikan** dan **mereproduksi** hasil pipeline, serta **memantau** eksekusi. Keputusan desainnya ada di [ADR-0004](../../docs/adr/0004-workbench-on-demand-aci.md), [ADR-0005](../../docs/adr/0005-workbench-custom-role-tanpa-delete.md), dan [ADR-0006](../../docs/adr/0006-workbench-boleh-mengubah-rule-aktif.md).
 
 - **Satu per anggota:** `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` (Azure Container Instances, `rg-nfp-app`, Indonesia Central, 1 vCPU / 4 GiB).
 - **Isinya identik dengan worker `job-nfp`:** Zeek + JA4, tshark, dan `nfp.py` versi `main`. Ditambah helper **`wb`** dan `nano`, `vim`, `less`, `jq`.
@@ -24,13 +24,20 @@ Workbench adalah terminal on-demand di Azure untuk **menguji rule**, **membuktik
 
 | Bisa dari workbench | Tidak bisa dari workbench (lewat jalur lain) |
 |---|---|
-| Mengambil rule aktif, mengedit draft, memvalidasi, dan **mengetes** rule pada PCAP (`wb rules`) | **Memasang rule ke pipeline.** Wajib lewat PR ke `rules/`: di-approve code owner, lalu di-deploy workflow `rules` |
+| Mengambil rule aktif, mengedit, memvalidasi, mengetes pada PCAP, dan **memasang** rule ke pipeline (`wb rules`) | **Menghapus** file rule dari `_config/` (perlu PR yang menghapus file di `rules/`) |
 | Upload PCAP bukti ke `evidence/` (`wb submit`), yang memicu pipeline | Menghapus atau menimpa bukti (immutability 20 hari + role tanpa delete) |
-| Membaca semua hasil kasus, log eksekusi, dan isi antrean | Mengubah hasil resmi `cases/<kasus>/`, `_config/`, `_index/` |
+| Membaca semua hasil kasus, log eksekusi, dan isi antrean | Mengubah hasil resmi `cases/<kasus>/` dan `_index/` |
 | Menjalankan `nfp.py` secara lokal pada PCAP apa pun | Mengubah kode worker atau image. Lewat PR ke `worker/` |
 | Menyimpan pekerjaan di `/work` (otomatis tersimpan) | Menghapus apa pun di storage, termasuk rekaman audit |
 
-Kenapa rule tidak bisa langsung dipasang dari workbench? Setiap rule yang aktif harus bisa ditelusuri: siapa yang mengubah, siapa yang menyetujui, dan kapan ter-deploy. Jejak itu dicatat oleh PR beserta metadata `git_commit`/`git_actor` di blob. Karena itu, workbench menjadi tempat **menyiapkan dan membuktikan** rule, sedangkan PR menjadi tempat **memasangnya**.
+Rule aktif bisa diubah dari **dua jalur**, dan **yang terakhir menang** ([ADR-0006](../../docs/adr/0006-workbench-boleh-mengubah-rule-aktif.md)):
+
+| Jalur | Jejak |
+|---|---|
+| `wb rules push` dari workbench | Arsip `_config/_history/wb-<waktu>-<anggota>/` + metadata (`wb_member`, `wb_session`, `sha256`, `previous_sha256`) + rekaman sesi terminal |
+| PR ke `rules/` di GitHub | Arsip `_config/_history/<commit>/` + metadata (`git_commit`, `git_actor`) + riwayat PR & approval |
+
+> ⚠️ Merge PR `rules/` berikutnya **menimpa** rule yang di-push dari workbench, tanpa peringatan. Setelah `wb rules push`, samakan isi `rules/` di repo lewat PR (langkah 8 di bawah).
 
 ## 2. Menyalakan, masuk, dan berhenti
 
@@ -88,8 +95,11 @@ wb rules check
 # 5. Tes draft: nfp.py dijalankan dengan rule AKTIF dan DRAFT pada PCAP yang sama
 wb rules test --case demo-01
 
-# 6. Ringkasan perubahan untuk deskripsi PR
+# 6. Lihat ringkasan perubahan dibanding rule aktif
 wb rules diff
+
+# 7. Pasang: validasi ulang, tampilkan diff, konfirmasi y/N, lalu tulis ke cases/_config/
+wb rules push
 ```
 
 Contoh output `wb rules test`:
@@ -115,15 +125,32 @@ RINGKASAN: 1 deteksi baru, 0 hilang, 0 sama.
 
 Deteksi `tls_missing_sni` tidak bergantung pada watchlist, jadi selalu `SAMA`.
 
-**7. Pasang lewat PR.** Setelah hasil tes sesuai, salin isi `/work/rules/ja4_watchlist.json` (`cat` lalu salin dari terminal) dan ajukan lewat GitHub. Tidak perlu clone atau git:
+Contoh `wb rules push`:
 
-1. Buka repo di GitHub → folder `rules/` → `ja4_watchlist.json` → ikon pensil (*Edit this file*).
-2. Tempel isi draft, lalu klik *Commit changes…* → pilih **Create a new branch … and start a pull request**.
-3. Di deskripsi PR, tempel output `wb rules diff` dan ringkasan `wb rules test` (kasus/PCAP apa yang dipakai). Ini menjadi bukti uji rule.
-4. Workflow `rules` memvalidasi PR, lalu code owner me-review dan approve.
-5. Setelah merge, rule ter-deploy ke `cases/_config/` dalam ±1 menit. Kasus berikutnya langsung memakainya. Cek dengan `wb rules diff`: hasilnya harus `sama dengan versi aktif`.
+```text
+~ ja4_watchlist.json: BERUBAH
+    + t13d3014h1_1d37bd780c83_5ae85263eb3b  uji push
 
-> `wb rules test` **tidak** mengunggah apa pun dan tidak membuat eksekusi `job-nfp`. Semua berjalan di dalam workbench, tanpa stempel waktu TSA.
+AKAN MENGUBAH RULE AKTIF pipeline: ja4_watchlist.json
+  - kasus yang diproses setelah ini langsung memakai rule baru;
+  - file yang tidak ada di draft TIDAK dihapus dari _config/;
+  - merge PR rules/ berikutnya di GitHub akan MENIMPA perubahan ini (terakhir menang).
+lanjut push? [y/N] y
+  OK   _config/ja4_watchlist.json  (sha256 cb3e7ab4790b…, arsip _config/_history/wb-20261215T153618Z-oscar/)
+```
+
+- Rule yang gagal validasi **tidak bisa** di-push.
+- Kasus yang diproses setelah push langsung memakai rule baru. Kasus lama tidak diproses ulang.
+- `wb rules pull` menampilkan asal versi aktif, mis. `dari workbench oscar, 2026-12-15T15:36:18Z` atau `dari GitHub: commit ae047a7, oleh AtokTajuddin`.
+
+**8. Samakan repo (sangat dianjurkan).** Supaya push dari workbench tidak tertimpa merge PR berikutnya, masukkan isi yang sama ke `rules/` di GitHub. Tidak perlu clone atau git:
+
+1. Jalankan `cat /work/rules/ja4_watchlist.json` dan salin isinya.
+2. GitHub → folder `rules/` → `ja4_watchlist.json` → ikon pensil (*Edit this file*) → tempel.
+3. *Commit changes…* → **Create a new branch … and start a pull request**. Di deskripsinya, tempel output `wb rules diff` dan ringkasan `wb rules test`.
+4. Setelah merge, workflow `rules` mengunggah isi yang sama. Rule tidak berubah, hanya asalnya tercatat ulang dari GitHub.
+
+> `wb rules test` **tidak** mengunggah apa pun dan tidak membuat eksekusi `job-nfp`. Semua berjalan di dalam workbench, tanpa stempel waktu TSA. Yang mengubah rule aktif hanya `wb rules push`.
 
 ### B. Menguji pipeline end-to-end dengan PCAP
 
@@ -182,10 +209,11 @@ wb verify --dir /work/hasil --pcap /work/sample.pcap
 | Perintah | Fungsi | Opsi penting |
 |---|---|---|
 | `wb whoami` | Anggota, image + commit, batas idle/TTL, identity | |
-| `wb rules pull` | Salin rule aktif `cases/_config/*.json` ke `/work/rules/`. Draft yang berbeda tidak ditimpa | `--dir`, `--force` |
+| `wb rules pull` | Salin rule aktif `cases/_config/*.json` ke `/work/rules/` + tampilkan asalnya (workbench/GitHub). Draft yang berbeda tidak ditimpa | `--dir`, `--force` |
 | `wb rules check` | Validasi draft dengan validator CI (`.github/scripts/validate_rules.py`) | `--dir` |
 | `wb rules diff` | Bandingkan draft dengan rule aktif (entri tambah/hapus/ubah label) | `--dir` |
 | `wb rules test` | Jalankan `nfp.py` dengan rule aktif dan draft pada PCAP yang sama. Tampilkan deteksi BARU/HILANG/SAMA dan JA4 yang terlihat | `--case <id>` atau `--pcap <file>`, `--sha`, `--dir` |
+| `wb rules push` | Pasang draft sebagai rule aktif di `cases/_config/` (wajib lulus validasi + konfirmasi). Arsip + metadata dicatat | `--dir`, `-y` |
 | `wb submit <pcap> --case <id>` | Upload ke `evidence/<id>/<nama file>`. Memicu pipeline | `-y` (tanpa konfirmasi) |
 | `wb status` | Isi antrean `nfp-jobs` + eksekusi `job-nfp` terbaru | `-n 20` |
 | `wb logs <eksekusi>` | Log console satu eksekusi dari Log Analytics | `--hours 72` |
@@ -234,6 +262,8 @@ Rekaman **tidak immutable**, tetapi perubahan sekecil apa pun terdeteksi oleh `w
 | `wb cases <id>`: *belum ada hasil* | Pipeline belum selesai (`wb status`), atau ID kasus salah. Cek `wb cases` |
 | `wb submit`: *sudah ada* | Bukti tidak bisa ditimpa. Ganti nama file atau `--case` |
 | `wb rules pull`: *tidak ditimpa* | Ada draft berbeda di `/work/rules/`. Pakai `--force` kalau memang mau dibuang |
+| `wb rules push`: *push dibatalkan* | Draft gagal validasi. Lihat baris `GAGAL` dari `wb rules check` |
+| Rule hasil push hilang | Tertimpa merge PR `rules/` (terakhir menang). Versi workbench masih ada di `_config/_history/wb-*`. Pulihkan dengan push ulang, lalu samakan repo |
 | `AuthorizationPermissionMismatch` | Aksi di luar hak workbench (lihat [bagian 1](#1-batas-peran-apa-yang-bisa-dan-tidak-bisa)) |
 
 ## 7. Pengembangan: uji lokal tanpa Azure

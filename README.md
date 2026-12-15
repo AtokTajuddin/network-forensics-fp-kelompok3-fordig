@@ -103,7 +103,7 @@ Semua resource berada di `var.location` (Indonesia Central), **kecuali** environ
 | `rg-nfp-app` | `id-nfp-github` | Identity GitHub Actions (OIDC, hanya branch `main`): tulis `cases/_config/` saja, update image `job-nfp` |
 | `rg-nfp-app` | `log-nfp` | Log Analytics (retensi 30 hari) untuk log eksekusi job dan log watchdog workbench |
 | `rg-nfp-app` | `wb-atha`, `wb-nisrina`, `wb-oscar`, `wb-arya` | Workbench on-demand (ACI, Indonesia Central, 1 vCPU / 4 GiB): Stopped saat tidak dipakai. Lihat [Workbench](#workbench) |
-| `rg-nfp-app` | `id-nfp-workbench` | Identity workbench: upload `evidence` & tulis `cases/_workbench/` **tanpa delete** (custom role), baca `cases`, queue, eksekusi job, log |
+| `rg-nfp-app` | `id-nfp-workbench` | Identity workbench: upload `evidence`, tulis `cases/_workbench/` & `cases/_config/` **tanpa delete** (custom role), baca `cases`, queue, eksekusi job, log |
 | `rg-nfp-tfstate` | storage state | State Terraform (backend `azurerm`), dibuat sekali di awal |
 
 Akses anggota diatur di `infra/access.tf`. Setiap anggota mendapat:
@@ -271,7 +271,7 @@ Anggota perlu ditambahkan sebagai *collaborator* (Write) agar bisa membuat branc
 
 | Folder | Pemilik | Isi | Saat PR dibuka | Setelah PR di-approve & merge |
 |---|---|---|---|---|
-| `rules/` | Oscaryavat | Rule deteksi JSON (`ja4_watchlist.json`, ambang & allowlist menyusul). Format: [rules/README.md](./rules/README.md) | Format divalidasi otomatis | Ter-upload ke `cases/_config/` dan langsung dipakai kasus berikutnya, tanpa build ulang (approve: Atha) |
+| `rules/` | Oscaryavat | Rule deteksi JSON (`ja4_watchlist.json`, ambang & allowlist menyusul). Format: [rules/README.md](./rules/README.md) | Format divalidasi otomatis | Ter-upload ke `cases/_config/` dan langsung dipakai kasus berikutnya, tanpa build ulang (approve: Atha). Rule juga bisa dipasang langsung dari workbench (`wb rules push`); yang terakhir menang |
 | `worker/` | Atha | `Dockerfile`, `nfp.py`, `requirements.txt` | Image di-build + smoke test (Zeek/JA4, tshark, Python) | Image `sha-<commit>` di-push ke GHCR dan `job-nfp` otomatis memakai image baru (approve: Atha) |
 | `infra/` | Atha | Terraform | Tidak ada workflow | Dijalankan manual oleh Atha (`terraform plan` / `apply`) |
 | `src/nfp/<modul>/` | Sesuai tabel tim | Kode modul 1–5 & Lapisan 5b | Review rekan sesuai telaah silang | Belum ter-deploy otomatis; diintegrasikan ke image worker pada tahap integrasi |
@@ -318,14 +318,14 @@ Pesan yang gagal lebih dari 3 kali dipindahkan ke `cases/_failed/`. Riwayat dan 
 
 ### Workbench
 
-Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Isinya identik dengan worker. Pakai workbench untuk **menguji rule** sebelum PR (`wb rules`), **membuktikan** hasil pipeline (`wb verify`), **mereproduksi** kasus (`wb replay`), dan **memantau** eksekusi (`wb status`, `wb logs`). Workbench juga dipakai saat demo. Keputusan desainnya ada di [ADR-0004](docs/adr/0004-workbench-on-demand-aci.md).
+Workbench adalah terminal on-demand di Azure, satu per anggota (`wb-<nama>`). Isinya identik dengan worker. Pakai workbench untuk **menyiapkan, menguji, dan memasang rule** (`wb rules`), **membuktikan** hasil pipeline (`wb verify`), **mereproduksi** kasus (`wb replay`), dan **memantau** eksekusi (`wb status`, `wb logs`). Workbench juga dipakai saat demo. Keputusan desainnya ada di [ADR-0004](docs/adr/0004-workbench-on-demand-aci.md).
 
 1. Start lewat Portal (`rg-nfp-app` → `wb-<nama>` → **Start**), `az container start -g rg-nfp-app -n wb-<nama>`, atau GitHub *Actions* → **workbench** → *Run workflow*.
 2. Masuk lewat Portal → *Containers* → *Connect* → **`/bin/bash`**, atau `az container exec -g rg-nfp-app -n wb-<nama> --exec-command /bin/bash`.
 3. Ketik `wb` untuk daftar perintah.
 4. Tidak perlu dimatikan. Workbench berhenti sendiri setelah 20 menit tanpa aktivitas terminal/CPU, walaupun terminal masih terbuka (maks 4 jam). Workbench tetap Stopped sampai di-Start manual lagi. Setiap sesi bash direkam ke `cases/_workbench/<nama>/audit/` (hash chain), dan folder `/work` disimpan lalu dipulihkan di Start berikutnya.
 
-Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi maupun rule aktif. Rule **diuji** di workbench lalu **dipasang** lewat PR. Kode juga tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
+Workbench tidak bisa menghapus apa pun di storage dan tidak bisa mengubah hasil resmi kasus. Rule aktif bisa dipasang dari workbench (`wb rules push`, tercatat di `_config/_history/` + rekaman sesi) maupun lewat PR ke `rules/`; yang terakhir menang ([ADR-0006](docs/adr/0006-workbench-boleh-mengubah-rule-aktif.md)). Kode tetap diubah lewat PR. Panduan lengkap ada di [worker/workbench/README.md](worker/workbench/README.md).
 
 ## Jadwal Pelaksanaan dan Keamanan Data Uji
 
