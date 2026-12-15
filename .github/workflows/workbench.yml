@@ -10,11 +10,13 @@ on:
     branches: [main]
     paths:
       - "worker/workbench/**"
+      - ".github/scripts/validate_rules.py"
       - ".github/workflows/workbench.yml"
   push:
     branches: [main]
     paths:
       - "worker/workbench/**"
+      - ".github/scripts/validate_rules.py"
       - ".github/workflows/workbench.yml"
   workflow_run:
     workflows: [worker]
@@ -80,6 +82,8 @@ jobs:
           provenance: false
           sbom: false
           pull: true
+          build-contexts: |
+            rules-validator=.github/scripts
           build-args: |
             BASE_IMAGE=${{ env.BASE_IMAGE }}
             WB_GIT_COMMIT=${{ steps.meta.outputs.short }}
@@ -98,7 +102,12 @@ jobs:
         run: |
           set -euo pipefail
           run_wb() { docker run --rm -e WB_OFFLINE_DIR=/store -e WB_MEMBER=ci -v wbstore:/store --entrypoint "$@"; }
-          run_wb sh "$IMG" -c 'zeek -N | grep -i ja4 && wb --help > /dev/null && echo "image OK"'
+          run_wb sh "$IMG" -c 'set -e; zeek -N | grep -i ja4; wb --help > /dev/null; for x in nano vim less jq; do command -v "$x"; done; echo "image OK"'
+
+          # wb rules check memakai validator CI: rule repo harus lulus, rule rusak harus gagal.
+          docker run --rm -v "$PWD/rules:/r:ro" --entrypoint wb "$IMG" rules check --dir /r
+          ! docker run --rm --entrypoint sh "$IMG" -c \
+            'mkdir -p /tmp/r && echo "[{\"ja4\": \"bukan-ja4\"}]" > /tmp/r/ja4_watchlist.json && wb rules check --dir /tmp/r'
 
           docker run -d --name wbt -e WB_OFFLINE_DIR=/store -e WB_MEMBER=ci \
             -e WB_IDLE_MIN=0.25 -e WB_POLL_SEC=2 -v wbstore:/store "$IMG"
