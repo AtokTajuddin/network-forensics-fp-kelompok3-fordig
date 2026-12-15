@@ -80,8 +80,9 @@ resource "azurerm_role_assignment" "wb_cases_read" {
   principal_type       = "ServicePrincipal"
 }
 
-# 3) cases: tulis HANYA di _workbench/ (rekaman audit + snapshot state). Hasil pipeline,
-#    _config/ dan _index/ tidak bisa diubah dari workbench.
+# 3) cases: tulis HANYA di _workbench/ (rekaman audit + snapshot state) dan _config/
+#    (rule aktif lewat `wb rules push`, ADR-0006). Hasil pipeline dan _index/ tidak bisa
+#    diubah dari workbench. Tanpa delete (custom role), jadi rule tidak bisa dihapus.
 resource "azurerm_role_assignment" "wb_cases_write" {
   scope              = local.cases_scope
   role_definition_id = azurerm_role_definition.blob_writer.role_definition_resource_id
@@ -98,6 +99,8 @@ resource "azurerm_role_assignment" "wb_cases_write" {
      OR
      (
       @Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith '_workbench/'
+      OR
+      @Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith '_config/'
      )
     )
   EOT
