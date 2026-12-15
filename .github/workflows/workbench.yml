@@ -1,0 +1,160 @@
+# Workbench (docs/adr/0004). PR: build + uji siklus hidup offline (tanpa push).
+# Main: push ghcr.io/atoktajuddin/nfp-workbench:sha-<commit> dan :main (private).
+# Image worker baru (workflow worker sukses) juga memicu rebuild, supaya isi forensik
+# workbench selalu sama dengan job-nfp. Run workflow manual bisa sekaligus START
+# workbench seorang anggota (container group ACI wb-<nama>).
+name: workbench
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "worker/workbench/**"
+      - ".github/workflows/workbench.yml"
+  push:
+    branches: [main]
+    paths:
+      - "worker/workbench/**"
+      - ".github/workflows/workbench.yml"
+  workflow_run:
+    workflows: [worker]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "Start workbench milik (none = hanya build ulang image)"
+        type: choice
+        default: none
+        options: [none, atha, nisrina, oscar, arya]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbench-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/atoktajuddin/nfp-workbench
+  BASE_IMAGE: ghcr.io/atoktajuddin/nfp:main
+  RESOURCE_GROUP: rg-nfp-app
+
+jobs:
+  build:
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.start == 'none') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # tarik base image private + push workbench
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: |
+          short="${GITHUB_SHA::7}"
+          echo "short=${short}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${short}" >> "$GITHUB_OUTPUT"
+
+      - name: Cek sintaks helper
+        run: python3 -m py_compile worker/workbench/wb.py worker/workbench/wbcommon.py worker/workbench/watchdog.py
+
+      # Base image (worker) private: login diperlukan juga saat PR, hanya untuk pull.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: worker/workbench
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          pull: true
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            WB_GIT_COMMIT=${{ steps.meta.outputs.short }}
+          tags: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=workbench
+          cache-to: type=gha,scope=workbench,mode=max
+
+      # Uji siklus hidup tanpa Azure (WB_OFFLINE_DIR): sesi terekam -> idle -> watchdog
+      # mengunggah audit + state lalu exit 0 -> start kedua me-restore /work -> rantai audit utuh.
+      - name: Uji siklus hidup (offline)
+        env:
+          IMG: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          run_wb() { docker run --rm -e WB_OFFLINE_DIR=/store -e WB_MEMBER=ci -v wbstore:/store --entrypoint "$@"; }
+          run_wb sh "$IMG" -c 'zeek -N | grep -i ja4 && wb --help > /dev/null && echo "image OK"'
+
+          docker run -d --name wbt -e WB_OFFLINE_DIR=/store -e WB_MEMBER=ci \
+            -e WB_IDLE_MIN=0.25 -e WB_POLL_SEC=2 -v wbstore:/store "$IMG"
+          sleep 3
+          printf 'mkdir -p /work/x && echo state-ok > /work/x/a.txt\necho rahasia > /work/.git-credentials\nexit\n' \
+            | docker exec -i wbt bash -i > /dev/null 2>&1
+          test "$(timeout 120 docker wait wbt)" = 0
+          docker logs wbt
+
+          run_wb wb "$IMG" audit verify
+          docker run --rm -e WB_OFFLINE_DIR=/store -e WB_MEMBER=ci -v wbstore:/store \
+            --entrypoint sh "$IMG" -c '
+              set -e
+              /opt/wb/venv/bin/python3 -c "import sys; sys.path.insert(0, \"/opt/wb\"); import watchdog, wbcommon as c; print(\"restore:\", watchdog.restore_state(c.store(\"cases\")))"
+              grep -q state-ok /work/x/a.txt
+              test ! -e /work/.git-credentials
+              echo "state OK (rahasia tidak ikut snapshot)"'
+
+      - name: Push ke GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          docker push "${IMAGE}:${{ steps.meta.outputs.tag }}"
+          docker tag "${IMAGE}:${{ steps.meta.outputs.tag }}" "${IMAGE}:main"
+          docker push "${IMAGE}:main"
+          {
+            echo "### Image workbench"
+            echo "- \`${IMAGE}:${{ steps.meta.outputs.tag }}\` (juga \`:main\`)"
+            echo "- Base: \`${BASE_IMAGE}\`"
+            echo "- Berlaku untuk workbench yang di-START setelah ini."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  start:
+    if: github.event_name == 'workflow_dispatch' && inputs.start != 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Login Azure (OIDC, tanpa secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Start wb-${{ inputs.start }}
+        env:
+          GROUP: wb-${{ inputs.start }}
+        run: |
+          set -euo pipefail
+          az container start -g "$RESOURCE_GROUP" -n "$GROUP" --no-wait --only-show-errors
+          {
+            echo "### Workbench \`${GROUP}\` di-start oleh @${GITHUB_ACTOR}"
+            echo "Masuk: Portal → ${GROUP} → Containers → Connect (pilih /bin/bash), atau"
+            echo '```'
+            echo "az container exec -g ${RESOURCE_GROUP} -n ${GROUP} --exec-command /bin/bash"
+            echo '```'
+            echo "Berhenti otomatis setelah idle 20 menit / maks 4 jam."
+          } >> "$GITHUB_STEP_SUMMARY"

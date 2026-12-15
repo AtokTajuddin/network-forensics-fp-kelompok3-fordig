@@ -1,5 +1,6 @@
 # PR: build + smoke test image (tanpa push). Merge ke main: push ke GHCR (private)
-# dengan tag sha-<commit>, lalu job-nfp di Azure di-update ke image itu.
+# dengan tag sha-<commit> (dipakai job-nfp) dan tag bergerak :main (base image workbench),
+# lalu job-nfp di Azure di-update ke image sha-<commit>.
 name: worker
 
 on:
@@ -7,11 +8,13 @@ on:
     branches: [main]
     paths:
       - "worker/**"
+      - "!worker/workbench/**" # workbench punya workflow sendiri
       - ".github/workflows/worker.yml"
   push:
     branches: [main]
     paths:
       - "worker/**"
+      - "!worker/workbench/**" # workbench punya workflow sendiri
       - ".github/workflows/worker.yml"
   workflow_dispatch:
 
@@ -88,7 +91,10 @@ jobs:
 
       - name: Push ke GHCR
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        run: docker push "${IMAGE}:${{ steps.meta.outputs.tag }}"
+        run: |
+          docker push "${IMAGE}:${{ steps.meta.outputs.tag }}"
+          docker tag "${IMAGE}:${{ steps.meta.outputs.tag }}" "${IMAGE}:main"
+          docker push "${IMAGE}:main"
 
   deploy:
     needs: build
