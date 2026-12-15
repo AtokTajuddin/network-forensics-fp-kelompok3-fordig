@@ -104,6 +104,10 @@ class DirStore:
         dest.write_bytes(data)
         return True
 
+    def meta(self, name: str) -> dict:
+        m = (self.root / name).with_name(Path(name).name + ".meta.json")
+        return json.loads(m.read_text()) if m.is_file() else {}
+
     def list(self, prefix: str = ""):
         if not self.root.exists():
             return []
@@ -143,6 +147,13 @@ class BlobStore:
             return True
         except ResourceNotFoundError:
             return False
+
+    def meta(self, name) -> dict:
+        from azure.core.exceptions import ResourceNotFoundError
+        try:
+            return dict(self.cc.get_blob_client(name).get_blob_properties().metadata or {})
+        except ResourceNotFoundError:
+            return {}
 
     def list(self, prefix=""):
         return sorted(b.name for b in self.cc.list_blobs(name_starts_with=prefix))

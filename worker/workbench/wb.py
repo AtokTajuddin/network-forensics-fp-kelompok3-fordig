@@ -20,6 +20,9 @@ import wbcommon as c  # noqa: E402
 NFP = os.environ.get("WB_NFP", "/opt/nfp/nfp.py")
 NFP_PY = os.environ.get("WB_NFP_PYTHON", "/opt/venv/bin/python3")
 CA_FILE = os.environ.get("WB_CA_FILE", "/etc/ssl/certs/ca-certificates.crt")
+RULES_DIR = os.environ.get("WB_RULES_DIR", "/work/rules")
+# Validator yang SAMA dengan CI (.github/scripts/validate_rules.py), disalin ke image saat build.
+VALIDATOR = Path(os.environ.get("WB_RULES_VALIDATOR", str(Path(__file__).resolve().parent / "validate_rules.py")))
 # Field yang berubah tiap run (waktu & versi alat), diabaikan saat membandingkan replay.
 VOLATILE = {"created", "modified", "published", "tool_versions", "finished"}
 
@@ -52,6 +55,17 @@ def case_files(case: str, sha: str | None) -> tuple:
         sha = shas[-1]
     prefix = f"{case}/{sha}/"
     return prefix, [n for n in names if n.startswith(prefix)]
+
+
+def fetch_pcap(case, sha, dest: Path) -> Path:
+    """Unduh hanya PCAP bukti milik kasus (lokasinya dari run.json)."""
+    prefix, _ = case_files(case, sha)
+    raw = c.store("cases").get(prefix + "run.json")
+    blob = json.loads(raw).get("blob", "") if raw else ""
+    pcap = dest / "evidence.pcap"
+    if not blob.startswith("evidence/") or not c.store("evidence").get_to(blob[len("evidence/"):], pcap):
+        raise SystemExit(f"PCAP bukti tidak ditemukan (run.json blob={blob!r})")
+    return pcap
 
 
 def fetch_case(case, sha, dest: Path) -> tuple:
@@ -285,6 +299,200 @@ def cmd_replay(a):
     sys.exit(0 if same else 1)
 
 
+# ---------- rules ----------
+
+def load_validator():
+    if not VALIDATOR.is_file():
+        raise SystemExit(f"validator tidak ada: {VALIDATOR}")
+    spec = importlib.util.spec_from_file_location("validate_rules", VALIDATOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def active_rules() -> dict:
+    """Rule yang sedang dipakai pipeline: cases/_config/*.json (tanpa _history/)."""
+    cases, out = c.store("cases"), {}
+    for n in cases.list("_config/"):
+        rel = n[len("_config/"):]
+        if "/" not in rel and rel.endswith(".json"):
+            out[rel] = n
+    return out
+
+
+def rules_check(d: Path) -> int:
+    print(f"validasi {d} (aturan sama dengan CI):")
+    return load_validator().main(str(d))
+
+
+def load_watchlist(data) -> dict:
+    try:
+        items = json.loads(data) if isinstance(data, (bytes, str)) else data
+    except json.JSONDecodeError:
+        return {}
+    return {w["ja4"]: w.get("label", "") for w in items or [] if isinstance(w, dict) and w.get("ja4")}
+
+
+def rules_diff(d: Path) -> int:
+    cases, act = c.store("cases"), active_rules()
+    names = sorted(set(act) | {p.name for p in d.glob("*.json")})
+    changed = 0
+    for name in names:
+        draft = (d / name).read_bytes() if (d / name).is_file() else None
+        live = cases.get(act[name]) if name in act else None
+        if draft == live:
+            print(f"= {name}: sama dengan versi aktif")
+            continue
+        changed += 1
+        if live is None:
+            print(f"+ {name}: file BARU (belum ada di _config/)")
+        elif draft is None:
+            print(f"- {name}: ada di _config/ tapi tidak ada di {d} (PR yang menghapus file ini akan menghapusnya)")
+        else:
+            print(f"~ {name}: BERUBAH")
+        if name == "ja4_watchlist.json":
+            old, new = load_watchlist(live or b"[]"), load_watchlist(draft or b"[]")
+            for ja4 in sorted(set(new) - set(old)):
+                print(f"    + {ja4}  {new[ja4]}")
+            for ja4 in sorted(set(old) - set(new)):
+                print(f"    - {ja4}  {old[ja4]}")
+            for ja4 in sorted(j for j in set(old) & set(new) if old[j] != new[j]):
+                print(f"    ~ {ja4}  label: {old[ja4]!r} -> {new[ja4]!r}")
+    print(f"\n{changed} file berbeda dari versi aktif" if changed else "\ntidak ada perubahan")
+    return changed
+
+
+def detections(outdir: Path) -> dict:
+    """{(detector, ja4): {count, label, sni}} dari bundle hasil nfp.py."""
+    bundle = json.loads(next(outdir.glob("*.stix.json")).read_text())
+    inds = {o["id"]: o for o in bundle["objects"] if o["type"] == "indicator"}
+    out = {}
+    for s in (o for o in bundle["objects"] if o["type"] == "sighting"):
+        ind = inds.get(s["sighting_of_ref"])
+        if not ind or ": " not in ind.get("name", ""):
+            continue
+        det, ja4 = ind["name"].split(": ", 1)
+        ev = s.get("x_nfp_evidence", {})
+        out[(det, ja4)] = {"count": s.get("count", 0),
+                           "label": ev.get("detector", {}).get("params", {}).get("label", ""),
+                           "sni": ev.get("observed", {}).get("sni", [])}
+    return out
+
+
+def observed_ja4(outdir: Path) -> dict:
+    """{ja4: {count, sni}} dari observations.json."""
+    seen = {}
+    for b in json.loads((outdir / "observations.json").read_text()):
+        objs = b.get("objects", [])
+        nt = next((o for o in objs if o.get("type") == "network-traffic"), {})
+        ja4 = nt.get("x_nfp_ja4")
+        if not ja4:
+            continue
+        e = seen.setdefault(ja4, {"count": 0, "sni": set()})
+        e["count"] += 1
+        e["sni"].update(o["value"] for o in objs if o.get("type") == "domain-name")
+    return seen
+
+
+def rules_test(d: Path, a):
+    if rules_check(d) != 0:
+        raise SystemExit("perbaiki dulu rule yang GAGAL validasi")
+    draft_wl = d / "ja4_watchlist.json"
+    if not draft_wl.is_file():
+        info(f"{draft_wl} tidak ada; diuji sebagai watchlist kosong")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        pcap = Path(a.pcap) if a.pcap else fetch_pcap(a.case, a.sha, tmp)
+        act = active_rules()
+        live = c.store("cases").get(act["ja4_watchlist.json"]) if "ja4_watchlist.json" in act else b"[]"
+        (tmp / "live.json").write_bytes(live)
+        if not draft_wl.is_file():
+            draft_wl = tmp / "empty.json"
+            draft_wl.write_text("[]")
+        case = c.safe_case_id(a.case or "rules-test")
+        print(f"\nmenjalankan nfp.py pada {pcap.name} ({c.sha256_file(pcap)[:12]}…) "
+              f"dengan rule AKTIF dan DRAFT (paralel, tanpa TSA)…")
+        procs = {}
+        for tag, wl in (("aktif", tmp / "live.json"), ("draft", draft_wl)):
+            procs[tag] = subprocess.Popen([NFP_PY, NFP, "run", str(pcap), "--case", case, "--out",
+                                           str(tmp / tag), "--no-tsa", "--watchlist", str(wl)],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for tag, pr in procs.items():
+            _, err = pr.communicate()
+            if pr.returncode != 0:
+                raise SystemExit(f"nfp.py ({tag}) gagal:\n{err[-2000:]}")
+        old, new = detections(tmp / "aktif"), detections(tmp / "draft")
+        seen = observed_ja4(tmp / "draft")
+        draft_set = load_watchlist(draft_wl.read_bytes())
+
+    print("\nDETEKSI dengan rule DRAFT (dibandingkan rule aktif):")
+    print(f"  {'status':<7} {'detector':<16} {'ja4':<38} {'koneksi':>7}  label / SNI")
+    for key in sorted(set(old) | set(new)):
+        det, ja4 = key
+        status = "BARU" if key not in old else ("HILANG" if key not in new else "SAMA")
+        e = new.get(key) or old[key]
+        extra = e["label"] or ", ".join(e["sni"][:2]) or "-"
+        print(f"  {status:<7} {det:<16} {ja4:<38} {e['count']:>7}  {extra}")
+    if not old and not new:
+        print("  (tidak ada deteksi)")
+    print(f"\nJA4 yang terlihat di PCAP ({len(seen)} unik, maks 20 teratas):")
+    print(f"  {'di draft':<8} {'ja4':<38} {'koneksi':>7}  SNI")
+    for ja4, e in sorted(seen.items(), key=lambda kv: -kv[1]["count"])[:20]:
+        mark = "ya" if ja4 in draft_set else ""
+        print(f"  {mark:<8} {ja4:<38} {e['count']:>7}  {', '.join(sorted(e['sni'])[:3]) or '(tanpa SNI)'}")
+    unused = sorted(set(draft_set) - set(seen))
+    if unused:
+        info(f"{len(unused)} JA4 di draft tidak muncul di PCAP ini (bukan error, hanya tidak teruji di sini)")
+    added = sum(1 for k in new if k not in old)
+    removed = sum(1 for k in old if k not in new)
+    print(f"\nRINGKASAN: {added} deteksi baru, {removed} hilang, "
+          f"{sum(1 for k in new if k in old)} sama.")
+    print("Kalau sudah sesuai: wb rules diff, lalu ajukan isi file ke rules/ lewat PR (lihat README).")
+
+
+def cmd_rules(a):
+    d = Path(a.dir)
+    if a.action == "pull":
+        cases, act = c.store("cases"), active_rules()
+        if not act:
+            print("belum ada rule aktif di cases/_config/")
+            return
+        d.mkdir(parents=True, exist_ok=True)
+        for name, blob in sorted(act.items()):
+            dest, data = d / name, cases.get(blob)
+            if dest.exists() and dest.read_bytes() != data and not a.force:
+                info(f"{dest} berisi draft yang berbeda; tidak ditimpa (pakai --force untuk menimpa)")
+                continue
+            dest.write_bytes(data)
+            m = cases.meta(blob)
+            print(f"  {dest}  <- _config/{name}  (commit {m.get('git_commit', '?')[:7]}, "
+                  f"oleh {m.get('git_actor', '?')})")
+        print("edit dengan nano/vim, lalu: wb rules check  |  wb rules test --case <kasus>")
+    elif a.action == "check":
+        sys.exit(rules_check(d))
+    elif a.action == "diff":
+        rules_diff(d)
+    else:
+        if not a.case and not a.pcap:
+            raise SystemExit("rules test: beri --case <kasus> atau --pcap <file>")
+        rules_test(d, a)
+
+
+def cmd_stop(a):
+    """Berhenti sekarang dengan rapi: watchdog (PID 1) menyimpan audit + /work, lalu container Stopped."""
+    import signal
+    if not a.yes and input("hentikan workbench sekarang? rekaman & /work disimpan dulu [y/N] ").strip().lower() != "y":
+        raise SystemExit("dibatalkan")
+    try:
+        cmdline = Path("/proc/1/cmdline").read_bytes()
+    except OSError:
+        cmdline = b""
+    if b"watchdog.py" not in cmdline:
+        raise SystemExit("PID 1 bukan watchdog workbench (bukan di dalam workbench?)")
+    os.kill(1, signal.SIGTERM)
+    print("watchdog diminta berhenti; sesi ini akan ditutup dalam beberapa detik.")
+
+
 def cmd_state(a):
     import watchdog
     st = c.store("cases")
@@ -353,6 +561,15 @@ def main(argv=None):
         s.add_argument("--pcap", help="mode lokal: file PCAP bukti")
         if name == "replay":
             s.add_argument("--watchlist", help="watchlist JA4 (default: cases/_config)")
+    s = sp.add_parser("rules", help="ambil, validasi, bandingkan, dan tes rule deteksi (deploy tetap lewat PR)")
+    s.add_argument("action", choices=["pull", "check", "diff", "test"])
+    s.add_argument("--dir", default=RULES_DIR, help=f"folder draft rule (default {RULES_DIR})")
+    s.add_argument("--case", help="test: pakai PCAP bukti kasus ini")
+    s.add_argument("--sha", help="test: SHA-256 PCAP kalau kasus punya lebih dari satu")
+    s.add_argument("--pcap", help="test: pakai file PCAP lokal")
+    s.add_argument("--force", action="store_true", help="pull: timpa draft yang berbeda")
+    s = sp.add_parser("stop", help="hentikan workbench sekarang (audit + /work disimpan dulu)")
+    s.add_argument("-y", "--yes", action="store_true", help="tanpa konfirmasi")
     s = sp.add_parser("state", help="snapshot folder /work")
     s.add_argument("action", choices=["list", "save", "restore"])
     s.add_argument("name", nargs="?")
@@ -364,7 +581,7 @@ def main(argv=None):
         p.error(f"{a.cmd}: beri CASE, atau --dir DIR --pcap PCAP")
     handlers = {"whoami": cmd_whoami, "submit": cmd_submit, "status": cmd_status, "logs": cmd_logs,
                 "cases": cmd_cases, "verify": cmd_verify, "replay": cmd_replay,
-                "state": cmd_state, "audit": cmd_audit}
+                "rules": cmd_rules, "stop": cmd_stop, "state": cmd_state, "audit": cmd_audit}
     if not a.cmd:
         p.print_help()
         return 0
