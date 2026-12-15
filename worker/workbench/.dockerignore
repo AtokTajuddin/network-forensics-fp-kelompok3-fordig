@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!wb.py
+!wbcommon.py
+!watchdog.py
+!bash.bashrc.wb

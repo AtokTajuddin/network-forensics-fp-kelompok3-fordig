@@ -1,0 +1,6 @@
+# Helper wb (venv terpisah /opt/wb/venv; venv worker /opt/venv tidak diubah)
+azure-identity==1.27.1
+azure-storage-blob==12.31.1
+azure-storage-queue==12.18.2
+azure-mgmt-appcontainers==5.1.0
+azure-monitor-query==2.0.0

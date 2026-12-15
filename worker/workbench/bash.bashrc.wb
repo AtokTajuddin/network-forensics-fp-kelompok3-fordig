@@ -1,0 +1,30 @@
+
+# ---- workbench nfp (ADR-0004): rekam setiap sesi bash interaktif ----
+# Dibungkus `script`: output terminal + timing (bisa diputar ulang dengan scriptreplay),
+# riwayat perintah bercap waktu. Diunggah watchdog ke cases/_workbench/<anggota>/audit/.
+if [[ $- == *i* && -z "${WB_RECORDING:-}" && -x /usr/bin/script ]]; then
+    export WB_RECORDING=1
+    WB_SID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    export WB_SDIR="${WB_SESSIONS_DIR:-/var/lib/wb/sessions}/$WB_SID"
+    mkdir -p "$WB_SDIR"
+    printf '{"started": "%s", "pid": %s, "tty": "%s"}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" "$(tty 2>/dev/null || echo none)" > "$WB_SDIR/meta.json"
+    exec /usr/bin/script -q -f --log-timing "$WB_SDIR/timing.log" \
+        --log-out "$WB_SDIR/session.log" -c "bash -i"
+fi
+
+if [[ $- == *i* ]]; then
+    export HISTFILE="${WB_SDIR:-/tmp}/bash_history"
+    export HISTTIMEFORMAT='%F %T %z  '
+    export HISTSIZE=100000 HISTFILESIZE=100000
+    shopt -s histappend
+    PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+    PS1='\[\e[1;36m\][wb:${WB_MEMBER:-local}]\[\e[0m\] \w \$ '
+    cd "${WB_WORK_DIR:-/work}" 2>/dev/null || true
+    if [[ -z "${WB_BANNER_SHOWN:-}" ]]; then
+        export WB_BANNER_SHOWN=1
+        echo "Workbench nfp | anggota: ${WB_MEMBER:-local} | image: ${WB_IMAGE:-unknown}"
+        echo "Sesi ini DIREKAM untuk jejak audit. Mati otomatis setelah idle ${WB_IDLE_MIN:-20} menit / maks ${WB_TTL_HOURS:-4} jam."
+        echo "Ketik 'wb' untuk daftar perintah. Folder /work disimpan otomatis saat workbench berhenti."
+    fi
+fi
