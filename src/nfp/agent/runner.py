@@ -9,7 +9,7 @@ from time import time
 from .evidence import utc
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import answer, requested_frame
-from .tools import CaseTools
+from .tools import TOOLS, CaseTools
 from .verifier import DATA_ERRORS, chronological
 
 
@@ -26,16 +26,20 @@ class _Session:
             "event": "tool",
             "step": len(self.events) + 1,
             "ts_utc": utc(time()),
-            "tool": name,
-            "args": args,
+            "tool": name if isinstance(name, str) and name in TOOLS else "unknown",
+            "args": {},
             "status": "ditolak",
         }
         self.events.append(event)
+        if not isinstance(args, dict) or len(json.dumps(args, allow_nan=False)) > 4096:
+            raise ValueError("Argumen tool tidak valid.")
         result = self.tools.call(name, args)
         if name == "query_alerts":
             self.visible.update((a["alert_id"], a) for a in result[:PAGE_SIZE])
         event.update(
-            status="ok", count=len(result) if isinstance(result, list) else len(result["frame_number"])
+            status="ok",
+            args=args,
+            count=len(result) if isinstance(result, list) else len(result["frame_number"]),
         )
         return result
 

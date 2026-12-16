@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import math
+import re
 from http.client import HTTPConnection
 
 from .tools import TOOLS
+from .verifier import LABELS
 
 MAX_CALLS = 8
 PAGE_SIZE = 20
@@ -80,7 +83,13 @@ class Ollama:
     def select_rows(self, alerts):
         """Triase massal memakai indeks per halaman. UID dan paket tetap diperiksa dari sumber."""
         rows = [
-            [i, a["type"][:80], str(a["severity"])[:32], a["score"], next(iter(a["frame_number"]), None)]
+            [
+                i,
+                _category(a["type"]),
+                _severity(a["severity"]),
+                a["score"],
+                next(iter(a["frame_number"]), None),
+            ]
             for i, a in enumerate(alerts, 1)
         ]
         prompt = (
@@ -117,18 +126,50 @@ class Ollama:
         return [alerts[i - 1] for i in picked]
 
 
+def _category(value):
+    return value if isinstance(value, str) and value in LABELS else "other"
+
+
+def _severity(value):
+    return value if value in ("low", "medium", "high", "critical") else "unknown"
+
+
+def _safe_row(row):
+    # Jangan meneruskan nama berkas, teks log, isi DNS, URI atau identitas pengguna.
+    # Domain dan atribut lain tetap dapat dibuktikan verifikator dari sumber aslinya.
+    result = {}
+    for k, v in row.items():
+        if k == "type":
+            result[k] = _category(v)
+        elif k == "severity":
+            result[k] = _severity(v)
+        elif k in {"ts", "duration", "score", "status_code", "size_bytes", "id.orig_p", "id.resp_p"}:
+            if type(v) in (int, float) and math.isfinite(v):
+                result[k] = v
+        elif k in {"src", "dst", "ip", "id.orig_h", "id.resp_h"}:
+            if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F:.\[\]]{1,64}", v):
+                result[k] = v
+        elif (
+            k in {"start_utc", "end_utc"}
+            and isinstance(v, str)
+            and re.fullmatch(r"[0-9T:.Z-]{1,36}", v)
+            or k in {"uid", "alert_id", "sha256"}
+            and isinstance(v, str)
+            and re.fullmatch(r"[\w.:-]{1,100}", v, re.ASCII)
+        ):
+            result[k] = v
+        elif k in {"zeek_uid", "conn_uids"} and isinstance(v, list):
+            result[k] = [
+                s for s in v[:12] if isinstance(s, str) and re.fullmatch(r"[\w.-]{1,100}", s, re.ASCII)
+            ]
+        elif k == "frame_number" and isinstance(v, list):
+            result[k] = [n for n in v[:12] if type(n) is int and n > 0]
+    return result
+
+
 def _observation(rows):
-    # Batasi ukuran konteks model. Verifikator selalu membaca sumber lengkap.
-    if isinstance(rows, list):
-        rows = [
-            {
-                k: v[:12] if isinstance(v, list) else v[:240] if isinstance(v, str) else v
-                for k, v in row.items()
-                if k not in {"reasons", "uri", "user_agents"}
-            }
-            for row in rows[:PAGE_SIZE]
-        ]
-    return json.dumps(rows, ensure_ascii=False, allow_nan=False)
+    data = [_safe_row(row) for row in rows[:PAGE_SIZE]] if isinstance(rows, list) else _safe_row(rows)
+    return json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
 def select(query, initial, call, model):
