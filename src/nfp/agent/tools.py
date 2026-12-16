@@ -37,6 +37,7 @@ def packet_filter(frames):
 class CaseTools:
     def __init__(self, case):
         self.data = Evidence(case)
+        self.alert_scope = None
 
     def call(self, name, args):
         if name not in TOOLS or not isinstance(args, dict):
@@ -54,7 +55,7 @@ class CaseTools:
         return page(
             (
                 a
-                for a in self.data.alerts.values()
+                for a in (self.data.alerts.values() if self.alert_scope is None else self.alert_scope)
                 if (not category or a["type"] == category)
                 and (frame_number is None or frame_number in a["frame_number"])
                 and a["score"] >= min_score

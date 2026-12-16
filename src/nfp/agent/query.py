@@ -1,4 +1,4 @@
-"""Pencarian terstruktur yang tetap tersedia saat model lokal mati."""
+"""Parse pertanyaan yang didukung. Model dan pencarian luring memakai batas yang sama."""
 
 import re
 from ipaddress import ip_address
@@ -7,25 +7,40 @@ from .evidence import endpoint, epoch
 from .verifier import rejected, representative, verify_candidate
 
 KEYWORDS = {
-    "executable_download": r"unduh|download|payload|executable",
-    "c2_beacon": r"beacon|\bc2\b",
-    "data_exfiltration": r"eksfil|exfil|kebocoran|data leak",
+    "executable_download": r"unduh|download|payload|executable|berkas eksekusi",
+    "c2_beacon": r"beacon|\bc2\b|berkala|periodik|berulang|rutin",
+    "data_exfiltration": r"eksfil|exfil|kebocoran|data (?:leak|bocor|dicuri|keluar)|pencurian data",
     "dns_tunneling": r"\bdns\b|tunnel",
-    "tls_anomaly": r"\btls\b|sertifikat",
-    "http_request": r"\bhttp\b",
+    "dns_query": r"\bdns\b|resolusi|pencarian domain",
+    "tls_anomaly": r"\b(?:tls|https)\b|sertifikat",
+    "tls_handshake": r"\b(?:tls|https)\b|sertifikat",
+    "http_request": r"\bhttp\b|permintaan web",
+    "external_tcp": r"\btcp\b",
 }
+FRAME = re.compile(
+    r"\b(?:frame(?:\.number)?|paket|bingkai)[ #:=]+(?:(?:nomor|no\.?|ke)[ #:\-]*)?(\d+)\b", re.IGNORECASE
+)
+FIRST = re.compile(r"\b(?:pertama|awal|terawal|first|earliest|mula-mula)\b", re.IGNORECASE)
+LAST = re.compile(r"\b(?:terakhir|terbaru|latest|last|paling akhir|paling baru)\b", re.IGNORECASE)
 
 
 def requested_frame(text):
-    match = re.search(r"\b(?:frame(?:\.number)?|paket)[ #:=]+(\d+)", text, re.IGNORECASE)
+    match = FRAME.search(text)
     return int(match[1]) if match else None
 
 
 def _scope(tools, alerts, text):
-    kinds = {k for k, pattern in KEYWORDS.items() if re.search(pattern, text, re.IGNORECASE)}
+    text = text.replace("[.]", ".")
+    tokens = [m[0].rstrip(".").casefold() for m in re.finditer(r"[\w.:-]+", text)]
+    ids = {w for w in tokens if re.fullmatch(r"(?:a|alert|dns|tls|http|external)-\d+", w)}
+    ids.update(a["alert_id"].casefold() for a in alerts if a["alert_id"].casefold() in tokens)
     constraints = {}
     frame = requested_frame(text)
     if frame is not None:
+        if len(FRAME.findall(text)) > 1 or re.search(
+            r"\d+\s*(?:dan|atau|,|-|sampai)\s*\d+", text, re.IGNORECASE
+        ):
+            return [], {}, False
         constraints["frame_number"] = frame
     digest = re.search(r"\b[0-9a-fA-F]{64}\b", text)
     if digest:
@@ -33,55 +48,115 @@ def _scope(tools, alerts, text):
     uid = re.search(r"\b(?:zeek_)?uid[ :=]+([\w.-]+)", text, re.IGNORECASE)
     if uid:
         constraints["zeek_uid"] = uid[1].rstrip(".")
-    tokens = [w.rstrip(".").casefold() for w in re.findall(r"[\w.:-]+", text)]
-    ids = {w for w in tokens if re.fullmatch(r"a-\d+", w)}
-    ids.update(a["alert_id"].casefold() for a in alerts if a["alert_id"].casefold() in tokens)
     names = {h["hostname"].casefold() for h in tools.data.hosts if h.get("hostname")}
     hosts = {h["ip"] for h in tools.data.hosts if h.get("hostname") and h["hostname"].casefold() in tokens}
-    for word in tokens:
-        if word in names:
+    ids.difference_update(names)
+    target = {}
+    for match in re.finditer(r"[\w.:-]+", text):
+        word = match[0].rstrip(".").casefold()
+        if word in names or word in ids or word == "frame.number":
             continue
         if word.count(".") == 3 or ":" in word:
             try:
-                constraints["ip"] = str(ip_address(word))
-                continue
+                ip = str(ip_address(word))
             except ValueError:
-                pass
-        if re.fullmatch(r"[\w.-]+\.[a-zA-Z]{2,}", word) and word.lower() != "frame.number":
+                if re.fullmatch(r"[\d.]+", word):
+                    return [], {}, False
+            else:
+                before = text[: match.start()]
+                direction = re.search(
+                    r"\b(dari|sumber|asal|ke|menuju|tujuan)(?:\s+(?:ip|host|alamat)){0,2}[: ]+$",
+                    before,
+                    re.IGNORECASE,
+                )
+                if direction:
+                    key = "src" if direction[1].lower() in {"dari", "sumber", "asal"} else "dst"
+                    if key in target and target[key] != ip:
+                        return [], {}, False
+                    target[key] = ip
+                elif constraints.get("ip", ip) != ip:
+                    return [], {}, False
+                else:
+                    constraints["ip"] = ip
+                continue
+        if re.fullmatch(r"[\w.-]+\.[a-z]{2,}", word):
+            if constraints.get("domain", word) != word:
+                return [], {}, False
             constraints["domain"] = word
-    understood = (
+    if re.search(r"\bhost\s+[a-z0-9]+-[\w-]+", text, re.IGNORECASE) and not hosts:
+        return [], {}, False
+    # Domain seperti dns.example dan ID seperti TLS-4 bukan kata kunci kategori.
+    words = re.sub(r"[\w-]+(?:\.[\w-]+)+|\b\w+-\d+\b", " ", text)
+    kinds = {k for k, pattern in KEYWORDS.items() if re.search(pattern, words, re.IGNORECASE)}
+    if re.search(r"tunnel|terowongan", words, re.IGNORECASE):
+        kinds.discard("dns_query")
+        kinds.add("dns_tunneling")
+    understood = bool(
         not text
         or constraints
+        or target
         or kinds
         or ids
         or hosts
-        or re.search(r"\b(alert|linimasa|timeline|ringkas|triase|temuan)\b", text, re.IGNORECASE)
+        or re.search(
+            r"\b(alert|linimasa|timeline|ringkas|triase|temuan|kronologi|urutan|kejadian|aktivitas|koneksi|komunikasi)\b",
+            text,
+            re.IGNORECASE,
+        )
     )
     scoped = []
     for a in alerts:
         if (kinds and a["type"] not in kinds) or (ids and a["alert_id"].casefold() not in ids):
             continue
-        ips = {endpoint(a[k])[0] for k in ("src", "dst")}
-        if hosts and not hosts.intersection(ips) or "ip" in constraints and constraints["ip"] not in ips:
+        ips = {k: endpoint(a[k])[0] for k in ("src", "dst")}
+        if any(ips[k] != ip for k, ip in target.items()):
             continue
-        if "frame_number" in constraints and constraints["frame_number"] not in a["frame_number"]:
+        if (hosts and not hosts.intersection(ips.values())) or (
+            "ip" in constraints and constraints["ip"] not in ips.values()
+        ):
+            continue
+        if frame is not None and frame not in a["frame_number"]:
             continue
         if "zeek_uid" in constraints and constraints["zeek_uid"] not in a["zeek_uid"]:
             continue
         scoped.append(a)
-    return sorted(scoped, key=lambda a: (epoch(a["start_utc"]), a["alert_id"])), constraints, understood
+    reverse = bool(LAST.search(text))
+    if reverse and FIRST.search(text):
+        return [], {}, False
+    return (
+        sorted(scoped, key=lambda a: (epoch(a["start_utc"]), a["alert_id"]), reverse=reverse),
+        constraints,
+        understood,
+    )
+
+
+def scope_for_request(tools, query, local):
+    """Batasi konteks sebelum paginasi, termasuk ketika pengguna meminta kejadian terakhir."""
+    if not query:
+        return None
+    scoped, constraints, understood = _scope(tools, tools.data.alerts.values(), query)
+    if not understood:
+        return []
+    if FIRST.search(query) or LAST.search(query):
+        for alert in scoped:
+            if representative(tools, alert, constraints)["verified"]:
+                return [alert]
+        return scoped[:1]
+    return scoped if local else None
 
 
 def answer(tools, alerts, query, selected=None):
-    """Kueri eksplisit membatasi baik hasil pencarian luring maupun usul dari model."""
+    """Cek lingkup pertanyaan sekali lagi sesudah model mengusulkan sitasi."""
     text = query or ""
     scoped, constraints, understood = _scope(tools, alerts, text)
-    first = re.search(r"\b(pertama|awal|first|earliest)\b", text, re.IGNORECASE)
+    if not understood:
+        return []
+    single = FIRST.search(text) or LAST.search(text)
     if selected is not None:
         allowed = {a["alert_id"] for a in scoped}
-        if first:
-            earliest = next((a for a in scoped if representative(tools, a, constraints)["verified"]), None)
-            allowed = {earliest["alert_id"]} if earliest else set()
+        if single:
+            first = next((a for a in scoped if representative(tools, a, constraints)["verified"]), None)
+            allowed = {first["alert_id"]} if first else set()
         results = []
         for c in selected:
             item = verify_candidate(tools, c)
@@ -92,14 +167,12 @@ def answer(tools, alerts, query, selected=None):
                 item = rejected("Sitasi tidak sesuai dengan pertanyaan.")
             results.append(item)
         return results
-    if not understood:
-        return []
     results = []
     for a in scoped:
         item = representative(tools, a, constraints)
         if not item["verified"]:
             item["alert_id"] = a["alert_id"]
         results.append(item)
-        if first and item["verified"]:
+        if single and item["verified"]:
             break
     return results

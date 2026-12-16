@@ -9,7 +9,7 @@ from time import time
 from .correlation import chronological
 from .evidence import utc
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
-from .query import answer, requested_frame
+from .query import answer, requested_frame, scope_for_request
 from .tools import TOOLS, CaseTools
 from .verifier import DATA_ERRORS
 
@@ -60,11 +60,17 @@ class _Session:
         chosen = None
         frame = requested_frame(query or "")
         filters = {"frame_number": frame} if frame is not None else {}
-        source = self.tools.data.alerts
-        total = len(source) if not filters else sum(frame in a["frame_number"] for a in source.values())
+        self.tools.alert_scope = scope_for_request(self.tools, query, mode == "local")
+        source = self.tools.alert_scope
+        if source is None:
+            source = self.tools.data.alerts.values()
+        total = len(source) if not filters else sum(frame in a["frame_number"] for a in source)
         alerts = self.call("query_alerts", {"limit": PAGE_SIZE if mode == "local" else 100, **filters})
         if not alerts:
-            mode, status = "off", "Tidak ada alert."
+            mode, status = (
+                "off",
+                "Tidak ada alert yang cocok atau pertanyaan belum didukung." if query else "Tidak ada alert.",
+            )
         elif mode == "api":
             mode, status = "off", "API eksternal dinonaktifkan. Triase berbasis aturan."
         elif mode == "local":
