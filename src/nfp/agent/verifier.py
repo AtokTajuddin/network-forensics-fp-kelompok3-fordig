@@ -42,7 +42,7 @@ def _match_alert(data, alert, conn, packet):
     )
 
 
-def _extra(data, uid):
+def _extra(data, uid, packet):
     """Indikator harus berasal dari UID ini, meskipun kasus memuat host lain."""
     logs = data.by_uid[uid]
     names = {
@@ -52,6 +52,19 @@ def _extra(data, uid):
         for name in domains(r)
         if re.fullmatch(r"[a-z0-9_.-]{1,253}", name)
     }
+    if len(names) > 1:
+        # HTTP keep-alive dan DNS dapat memiliki banyak transaksi pada satu UID.
+        ts = epoch(packet["ts_utc"])
+        names = {
+            name
+            for kind in ("http", "dns", "ssl")
+            for row in logs[kind]
+            if "ts" in row and abs(epoch(row["ts"]) - ts) <= 1e-6
+            for name in domains(row)
+            if name in names
+        }
+        if len(names) != 1:
+            names.clear()
     files = [*logs["files"], *(r for r in data.objects if uid in uids(r))]
     hashes = {r["sha256"].lower() for r in files if re.fullmatch("[a-fA-F0-9]{64}", r.get("sha256") or "")}
     return names, hashes
@@ -115,7 +128,7 @@ def verify_candidate(tools, candidate):
             or str(ip_address(candidate["ip"])) not in {e[0] for e in flow(conn)}
         ):
             return rejected("IP tidak sesuai dengan koneksi.")
-        names, hashes = _extra(data, uid)
+        names, hashes = _extra(data, uid, packets[0])
         extras = {}
         for key, values, normalize in [("domain", names, domain_key), ("sha256", hashes, str.lower)]:
             if key in candidate:

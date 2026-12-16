@@ -71,3 +71,14 @@ class GroundingTests(unittest.TestCase):
         trace = (self.root / str(self.n) / "agent_trace.jsonl").read_text()
         self.assertNotIn("MARKER_PRIVATE", trace)
         self.assertIn("ditolak", trace)
+
+    def test_only_the_domain_of_this_transaction_is_cited(self):
+        path = self.case / "zeek/http.log"
+        first = json.loads(path.read_text())
+        second = {**first, "host": "second.example", "ts": first["ts"] + 1}
+        path.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n")
+        self.assertEqual(self.ask("paket 5")["findings"][0]["domain"], "second.example")
+        self.assertFalse(self.ask("paket 5 domain unduh.example")["findings"][0]["verified"])
+        with path.open("a") as fp:
+            fp.write(json.dumps({**second, "host": "ambiguous.example"}) + "\n")
+        self.assertNotIn("domain", self.ask("paket 5")["findings"][0])
