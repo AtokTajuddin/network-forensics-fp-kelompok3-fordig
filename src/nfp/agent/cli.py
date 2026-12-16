@@ -27,6 +27,7 @@ def register_commands(sub):
         output.add_argument("--out", type=Path, help="direktori sesi baru di luar kasus")
         if name == "ask":
             parser.add_argument("--query", required=True, help="pertanyaan forensik")
+            parser.add_argument("--head", help="periksa hash akhir kasus tertutup dan artefak masukan 5b")
         else:
             output.add_argument(
                 "--register", action="store_true", help="catat hasil di kasus terbuka lewat Modul 2"
@@ -52,9 +53,18 @@ def cmd_agent(args):
             out = args.out or root.with_name(f"{root.name}-5b-{uuid4().hex[:12]}")
         model = Ollama()
         report = run_triage(
-            root, out, ai_mode=args.ai_mode, query=getattr(args, "query", None), custody=custody, model=model
+            root,
+            out,
+            ai_mode=args.ai_mode,
+            query=getattr(args, "query", None),
+            custody=custody,
+            model=model,
+            expected_head=getattr(args, "head", None),
         )
     except ModuleNotFoundError:
+        if getattr(args, "head", None) is not None:
+            print("Pemeriksaan --head memerlukan Modul 2 (Protect).", file=sys.stderr)
+            return 2
         print("Modul 2 belum tersedia. Gunakan --out di luar kasus.", file=sys.stderr)
         return 2
     except DATA_ERRORS as exc:

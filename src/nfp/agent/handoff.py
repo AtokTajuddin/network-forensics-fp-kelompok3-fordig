@@ -42,6 +42,14 @@ def _checked_chain(data, expected_head):
     return entries
 
 
+def check_closed_inputs(data, expected_head):
+    """Periksa hanya masukan 5b terhadap hash akhir yang disimpan di luar kasus."""
+    entries = _checked_chain(data, expected_head)
+    if entries[-1]["action"] != "case_closed":
+        raise ValueError("Kasus harus sudah ditutup untuk memakai hash akhir.")
+    check_artifacts(data, entries)
+
+
 def verify_handoff(case, *, expected_head=None):
     """Ulangi verifikasi sitasi dan relasi pada hasil triase terdaftar, tanpa mempercayai flag verified."""
     tools = CaseTools(case)

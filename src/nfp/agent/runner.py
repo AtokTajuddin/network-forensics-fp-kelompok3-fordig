@@ -8,7 +8,7 @@ from time import time
 
 from .correlation import attach_profile, attach_targets, chronological
 from .evidence import utc
-from .handoff import check_artifacts, verify_handoff
+from .handoff import check_artifacts, check_closed_inputs, verify_handoff
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import PROFILE, TARGETS, answer, requested_frame, scope_for_request
 from .tools import TOOLS, CaseTools
@@ -130,7 +130,7 @@ def _check_open(tools, custody):
     check_artifacts(tools.data, entries)
 
 
-def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=None):
+def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=None, expected_head=None):
     """Tulis sesi baru di luar kasus, atau daftarkan hasil pada CustodyLog yang masih terbuka."""
     tools = CaseTools(case)
     root = tools.data.root
@@ -139,6 +139,10 @@ def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=No
         raise ValueError("Mode AI tidak dikenal.")
     if query is not None and (not query.strip() or len(query) > 2000):
         raise ValueError("Pertanyaan harus 1..2000 karakter.")
+    if expected_head is not None:
+        if query is None or custody is not None:
+            raise ValueError("Hash akhir hanya berlaku untuk pertanyaan pada kasus tertutup.")
+        check_closed_inputs(tools.data, expected_head)
     if custody is not None:
         if query is not None or out != root or custody.case_dir != root:
             raise ValueError("Custody hanya untuk triase di direktori kasus yang sama.")
@@ -154,6 +158,9 @@ def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=No
         model = Ollama()
     start = len(model.inference) if isinstance(model, Ollama) else 0
     report = session.analyze(query, ai_mode, model)
+    if expected_head is not None:
+        check_closed_inputs(tools.data, expected_head)
+        session.events[-1]["custody_head"] = expected_head
     if isinstance(model, Ollama) and len(model.inference) > start:
         session.events[-1]["inference"] = model.inference[start:]
     trace = "".join(json.dumps(e, allow_nan=False) + "\n" for e in session.events).encode()

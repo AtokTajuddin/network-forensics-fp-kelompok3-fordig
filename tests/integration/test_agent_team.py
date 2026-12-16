@@ -82,3 +82,38 @@ class TeamTest(unittest.TestCase):
         self.log.register_artifact(path, module="agent")
         with self.assertRaisesRegex(ValueError, "trace"):
             verify_handoff(self.case, expected_head=self.log.head)
+
+    def test_ask_can_bind_its_trace_to_a_closed_case(self):
+        out = self.root / "session"
+        head = self.log.close()
+        args = ["--query", "paket 5", "--ai-mode", "off", "--out", str(out)]
+        self.assertEqual(self.command("ask", *args, "--head", "0" * 64), 2)
+        self.assertFalse(out.exists())
+        self.assertEqual(self.command("ask", *args, "--head", head), 0)
+        finish = json.loads((out / "agent_trace.jsonl").read_bytes().splitlines()[-1])
+        self.assertEqual(finish["custody_head"], head)
+        self.assertEqual(verify_case(self.case, expected_head=head).status, "LULUS")
+
+    def test_open_case_or_changed_index_cannot_answer_with_a_trusted_head(self):
+        out = self.root / "session"
+        with self.assertRaisesRegex(ValueError, "ditutup"):
+            run_triage(self.case, out, query="paket 5", expected_head=self.log.head, ai_mode="off")
+        head = self.log.close()
+        with (self.case / "packets.sqlite").open("ab") as stream:
+            stream.write(b" ")
+        with self.assertRaisesRegex(ValueError, "packets.sqlite"):
+            run_triage(self.case, out, query="paket 5", expected_head=head, ai_mode="off")
+        self.assertFalse(out.exists())
+
+    def test_input_change_during_ask_prevents_writing_the_session(self):
+        out = self.root / "session"
+        head = self.log.close()
+
+        def change_input(_):
+            with (self.case / "alerts.json").open("ab") as stream:
+                stream.write(b" ")
+            return {"findings": [{"alert_id": "A-01", "zeek_uid": "CdemoHttp", "frame_number": 5}]}
+
+        with self.assertRaisesRegex(ValueError, "alerts.json"):
+            run_triage(self.case, out, query="paket 5", expected_head=head, model=change_input)
+        self.assertFalse(out.exists())
