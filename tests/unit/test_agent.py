@@ -333,6 +333,46 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(result["findings"][0]["verified"])
         self.assertEqual(http.return_value.request.call_count, 3)
 
+    def _many_alerts(self, n):
+        path = self.case / "alerts.json"
+        row = json.loads(path.read_text())[0]
+        path.write_text(json.dumps([{**row, "alert_id": f"A-{i:03}"} for i in range(n)]))
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_batch_rows_are_local_to_each_page_and_reverified(self, http):
+        self._many_alerts(21)
+        path = self.case / "alerts.json"
+        data = json.loads(path.read_text())
+        data[1]["zeek_uid"] = ["Cfake"]
+        path.write_text(json.dumps(data))
+        http.return_value.getresponse.side_effect = [
+            Mock(status=404),
+            chat_response({"rows": [1, 2]}),
+            chat_response({"rows": [1]}),
+        ]
+        result = run_triage(self.case, self.root / "pages")
+        self.assertEqual(result["mode"], "local")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["tool_calls"], 2)
+        self.assertEqual(http.return_value.request.call_count, 3)
+        self.assertEqual(
+            [(f["alert_id"], f["verified"]) for f in result["findings"]],
+            [("A-000", True), ("A-020", True), ("A-001", False)],
+        )
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_invalid_page_discards_partial_selection(self, http):
+        self._many_alerts(43)
+        for i, bad in enumerate([[0], [True], [21], [2, 2], "all"]):
+            http.return_value.getresponse.side_effect = [
+                chat_response({"rows": [1]}, "qwen2.5:7b"),
+                chat_response({"rows": bad}, "qwen2.5:7b"),
+            ]
+            result = run_triage(self.case, self.root / str(i))
+            self.assertEqual(result["mode"], "off")
+            self.assertFalse(result["truncated"])
+            self.assertEqual(len(result["findings"]), 43)
+
     def test_frame_filter_runs_before_pagination(self):
         path = self.case / "alerts.json"
         rows = {a["alert_id"]: a for a in json.loads(path.read_text())}

@@ -7,7 +7,7 @@ from pathlib import Path
 from time import time
 
 from .evidence import utc
-from .model import MAX_CALLS, PAGE_SIZE, Ollama, select
+from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import answer, requested_frame
 from .tools import CaseTools
 from .verifier import DATA_ERRORS, chronological
@@ -39,9 +39,20 @@ class _Session:
         )
         return result
 
+    def _batch(self, model, alerts, total):
+        page = alerts
+        chosen = []
+        while True:
+            chosen.extend(model.select_rows(page))
+            if len(alerts) >= total or len(self.events) >= MAX_CALLS:
+                return chosen
+            page = self.call("query_alerts", {"limit": PAGE_SIZE, "offset": len(alerts)})
+            alerts.extend(page)
+
     def analyze(self, query, ai_mode, model):
         mode, status = ai_mode, "ok"
         selected = None
+        chosen = None
         frame = requested_frame(query or "")
         filters = {"frame_number": frame} if frame is not None else {}
         source = self.tools.data.alerts
@@ -53,14 +64,17 @@ class _Session:
             mode, status = "off", "API eksternal dinonaktifkan. Triase berbasis aturan."
         elif mode == "local":
             try:
-                selected = select(query, alerts, self.call, model)
-                alerts = [a for a in self.visible.values() if frame is None or frame in a["frame_number"]]
+                if query is None and total > DETAILED_LIMIT and isinstance(model, Ollama):
+                    chosen = self._batch(model, alerts, total)
+                else:
+                    selected = select(query, alerts, self.call, model)
+                    alerts = [a for a in self.visible.values() if frame is None or frame in a["frame_number"]]
             except (*DATA_ERRORS, HTTPException, RecursionError):
                 mode, status = "off", "Ollama tidak tersedia atau respons ditolak. Triase berbasis aturan."
         if mode == "off":
             while len(alerts) < total and len(self.events) < MAX_CALLS:
                 alerts.extend(self.call("query_alerts", {"limit": 100, "offset": len(alerts), **filters}))
-        ordered = chronological(answer(self.tools, alerts, query, selected))
+        ordered = chronological(answer(self.tools, alerts if chosen is None else chosen, query, selected))
         verified = sum(f["verified"] for f in ordered)
         report = {
             "requested_mode": ai_mode,
