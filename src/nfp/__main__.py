@@ -1,5 +1,6 @@
-"""Entry point mandiri sebelum integrasi CLI Modul 2/5."""
+"""Supaya `python -m nfp ...` bisa dijalankan."""
+import sys
 
-from nfp.agent.cli import main
+from nfp.cli import main
 
-raise SystemExit(main())
+sys.exit(main())
