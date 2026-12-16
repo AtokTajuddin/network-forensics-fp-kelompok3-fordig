@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lapisan 5b — hasil triase dan tanya jawab",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["requested_mode", "mode", "status", "query", "tool_calls", "trace_sha256", "truncated", "findings"],
+  "properties": {
+    "requested_mode": {"enum": ["local", "off", "api"]},
+    "mode": {"enum": ["local", "off"]},
+    "status": {"type": "string"},
+    "query": {"type": ["string", "null"], "maxLength": 2000},
+    "tool_calls": {"type": "integer", "minimum": 1, "maximum": 8},
+    "trace_sha256": {"$ref": "#/$defs/sha"},
+    "truncated": {"type": "boolean"},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+  },
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hostFact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["value", "frame_number"],
+      "properties": {
+        "value": {"type": "string", "minLength": 1, "maxLength": 64},
+        "frame_number": {"type": "integer", "minimum": 1}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verified", "claim", "tactic", "attack", "citations"],
+      "properties": {
+        "verified": {"type": "boolean"},
+        "claim": {"type": "string", "minLength": 1},
+        "tactic": {"type": "string"},
+        "attack": {"type": "array", "items": {"type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$"}},
+        "citations": {"type": "array", "items": {"type": "string"}},
+        "alert_id": {"type": "string"},
+        "previous_alert_id": {"type": "string"},
+        "target_evidence": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"enum": ["desktop", "documents", "browsers", "wallets", "api_keys", "logins", "camera", "audio"]},
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        },
+        "relation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["basis", "elapsed_seconds"],
+          "properties": {
+            "basis": {"enum": ["connection", "sha256", "dns_resolution", "domain", "destination", "sequence"]},
+            "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}
+          }
+        },
+        "host_evidence": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "hostname": {"$ref": "#/$defs/hostFact"},
+            "username": {"$ref": "#/$defs/hostFact"},
+            "mac": {"$ref": "#/$defs/hostFact"}
+          }
+        },
+        "start_utc": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "src": {"type": "string"},
+        "dst": {"type": "string"},
+        "zeek_uid": {"type": "string", "minLength": 1},
+        "frame_number": {"type": "integer", "minimum": 1},
+        "filter": {"type": "string", "pattern": "^frame\\.number in \\{[1-9][0-9]*\\}$"},
+        "domain": {"type": "string"},
+        "sha256": {"$ref": "#/$defs/sha"},
+        "reason": {"type": "string", "minLength": 1}
+      },
+      "dependentRequired": {"relation": ["previous_alert_id"]},
+      "if": {"properties": {"verified": {"const": true}}},
+      "then": {
+        "required": ["alert_id", "start_utc", "src", "dst", "zeek_uid", "frame_number", "filter"],
+        "properties": {"citations": {"minItems": 5}}
+      },
+      "else": {
+        "not": {"anyOf": [{"required": ["relation"]}, {"required": ["host_evidence"]}, {"required": ["target_evidence"]}]},
+        "required": ["reason"],
+        "properties": {
+          "claim": {"const": "TIDAK TERVERIFIKASI"},
+          "citations": {"maxItems": 0},
+          "attack": {"maxItems": 0}
+        }
+      }
+    }
+  }
+}
