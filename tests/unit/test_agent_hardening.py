@@ -1,12 +1,16 @@
 """Regresi 5b dengan masukan tidak tepercaya dan bukti yang saling bertentangan."""
 
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from nfp.agent import CaseTools, run_triage
+from nfp.agent.correlation import chronological
+from nfp.agent.evidence import utc
 from nfp.agent.model import Ollama
 from scripts.demo_agent import make_case
 
@@ -72,6 +76,40 @@ class GroundingTests(unittest.TestCase):
         self.assertNotIn("MARKER_PRIVATE", trace)
         self.assertIn("ditolak", trace)
 
+    def test_relations_require_verified_rows_and_expire(self):
+        def repeat(seconds):
+            p = self.case / "alerts.json"
+            original = next(a for a in json.loads(p.read_text()) if a["alert_id"] == "A-01")
+            copy = {
+                **original,
+                "alert_id": "B-02",
+                "start_utc": 1760000000 + seconds,
+                "end_utc": 1760000000 + seconds,
+                "zeek_uid": ["Clater"],
+                "frame_number": [25],
+            }
+            original.update(start_utc=1760000000, end_utc=1760000000)
+            p.write_text(json.dumps([original, copy]))
+            p = self.case / "zeek/conn.log"
+            web = json.loads(p.read_text().splitlines()[0])
+            web.update(ts=1760000000, duration=0)
+            p.write_text(
+                json.dumps(web)
+                + "\n"
+                + json.dumps({**web, "uid": "Clater", "ts": 1760000000 + seconds})
+                + "\n"
+            )
+            with closing(sqlite3.connect(self.case / "packets.sqlite")) as db, db:
+                db.execute("UPDATE packets SET ts_utc=? WHERE frame_number=5", (utc(1760000000),))
+                db.execute(
+                    "INSERT OR REPLACE INTO packets SELECT 25,?,src_ip,dst_ip,src_port,dst_port,proto FROM packets WHERE frame_number=5",
+                    (utc(1760000000 + seconds),),
+                )
+            return self.ask()["findings"][-1]
+
+        self.assertEqual(repeat(20)["relation"]["basis"], "destination")
+        self.assertNotIn("previous_alert_id", repeat(7200))
+
     def test_only_the_domain_of_this_transaction_is_cited(self):
         path = self.case / "zeek/http.log"
         first = json.loads(path.read_text())
@@ -82,3 +120,38 @@ class GroundingTests(unittest.TestCase):
         with path.open("a") as fp:
             fp.write(json.dumps({**second, "host": "ambiguous.example"}) + "\n")
         self.assertNotIn("domain", self.ask("paket 5")["findings"][0])
+
+    def test_resolution_requires_matching_name_time_ip_and_source(self):
+        data = CaseTools(self.case).data
+        dns = data.by_uid["CdemoDns"]["dns"][0]
+        first = {
+            "verified": True,
+            "alert_id": "a",
+            "zeek_uid": "CdemoDns",
+            "src": dns["id.orig_h"],
+            "dst": dns["id.resp_h"],
+            "domain": dns["query"],
+            "frame_number": 7,
+            "start_utc": utc(dns["ts"]),
+        }
+        for address, offset, expected in [
+            ("192.0.2.8", 0, "dns_resolution"),
+            ("192.0.2.7", 0, "domain"),
+            ("192.0.2.8", 1, "domain"),
+        ]:
+            dns["answers"] = [address]
+            a = {**first, "start_utc": utc(dns["ts"] + offset)}
+            b = {
+                **first,
+                "alert_id": "b",
+                "zeek_uid": "CdemoHttp",
+                "dst": "192.0.2.8",
+                "start_utc": utc(dns["ts"] + 10),
+                "claim": "",
+                "citations": [],
+            }
+            self.assertEqual(chronological([a, b], data)[1]["relation"]["basis"], expected)
+            c = {**b, "src": "10.1.1.1"}
+            c.pop("previous_alert_id")
+            c.pop("relation")
+            self.assertNotIn("relation", chronological([a, c], data)[1])

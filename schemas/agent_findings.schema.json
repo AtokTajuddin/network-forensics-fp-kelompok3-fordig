@@ -28,6 +28,14 @@
         "citations": {"type": "array", "items": {"type": "string"}},
         "alert_id": {"type": "string"},
         "previous_alert_id": {"type": "string"},
+        "relation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["basis", "elapsed_seconds"],
+          "properties": {
+            "basis": {"enum": ["connection", "sha256", "dns_resolution", "domain", "destination", "sequence"]},
+            "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}
+          }
+        },
         "start_utc": {"type": "string", "format": "date-time", "pattern": "Z$"},
         "src": {"type": "string"},
         "dst": {"type": "string"},
@@ -38,12 +46,14 @@
         "sha256": {"$ref": "#/$defs/sha"},
         "reason": {"type": "string", "minLength": 1}
       },
+      "dependentRequired": {"relation": ["previous_alert_id"]},
       "if": {"properties": {"verified": {"const": true}}},
       "then": {
         "required": ["alert_id", "start_utc", "src", "dst", "zeek_uid", "frame_number", "filter"],
         "properties": {"citations": {"minItems": 5}}
       },
       "else": {
+        "not": {"required": ["relation"]},
         "required": ["reason"],
         "properties": {
           "claim": {"const": "TIDAK TERVERIFIKASI"},

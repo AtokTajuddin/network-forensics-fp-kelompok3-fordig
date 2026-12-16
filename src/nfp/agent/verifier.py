@@ -14,6 +14,9 @@ LABELS = {
     "data_exfiltration": ("eksfiltrasi data", "Exfiltration"),
     "tls_anomaly": ("anomali TLS", "Observasi TLS"),
     "http_request": ("permintaan HTTP", "Observasi HTTP"),
+    "dns_query": ("permintaan DNS", "Observasi DNS"),
+    "tls_handshake": ("negosiasi TLS", "Observasi TLS"),
+    "external_tcp": ("koneksi TCP eksternal", "Observasi TCP"),
 }
 REQUIRED = {"alert_id", "zeek_uid", "frame_number"}
 OPTIONAL = {"ip", "domain", "sha256"}
@@ -182,31 +185,3 @@ def representative(tools, alert, constraints):
     except DATA_ERRORS:
         return rejected("Artefak tidak lengkap atau rusak.")
     return rejected("Tidak ditemukan pasangan UID dan paket yang sesuai.")
-
-
-def chronological(findings):
-    """Urutkan dengan waktu sumber dan tautkan kejadian untuk host yang sama, tanpa menyimpulkan sebab."""
-    seen = {}
-    result = []
-    for f in sorted(
-        (f for f in findings if f["verified"]), key=lambda f: (epoch(f["start_utc"]), f["alert_id"])
-    ):
-        if f["alert_id"] in seen:
-            continue
-        previous = next(
-            (
-                p
-                for p in reversed(result)
-                if p["src"] == f["src"] and epoch(p["start_utc"]) < epoch(f["start_utc"])
-            ),
-            None,
-        )
-        if previous:
-            f["previous_alert_id"] = previous["alert_id"]
-            f["claim"] += f" Host sumber juga muncul lebih awal pada {previous['alert_id']}."
-            f["citations"].extend(
-                [previous["alert_id"], previous["zeek_uid"], f"frame {previous['frame_number']}"]
-            )
-        seen[f["alert_id"]] = f
-        result.append(f)
-    return result + [f for f in findings if not f["verified"]]

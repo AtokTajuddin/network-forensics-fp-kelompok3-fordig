@@ -6,11 +6,12 @@ from http.client import HTTPException
 from pathlib import Path
 from time import time
 
+from .correlation import chronological
 from .evidence import utc
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import answer, requested_frame
 from .tools import TOOLS, CaseTools
-from .verifier import DATA_ERRORS, chronological
+from .verifier import DATA_ERRORS
 
 
 class _Session:
@@ -78,7 +79,9 @@ class _Session:
         if mode == "off":
             while len(alerts) < total and len(self.events) < MAX_CALLS:
                 alerts.extend(self.call("query_alerts", {"limit": 100, "offset": len(alerts), **filters}))
-        ordered = chronological(answer(self.tools, alerts if chosen is None else chosen, query, selected))
+        ordered = chronological(
+            answer(self.tools, alerts if chosen is None else chosen, query, selected), self.tools.data
+        )
         verified = sum(f["verified"] for f in ordered)
         report = {
             "requested_mode": ai_mode,
