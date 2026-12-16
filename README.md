@@ -170,9 +170,22 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
 Status implementasi saat ini:
-- Paket `src/nfp/` belum diimplementasikan.
+- Lapisan 5b menyediakan `nfp triage` untuk menyusun linimasa dan `nfp ask` untuk menelusuri bukti. [Panduan triase dan verifikasi sitasi](docs/l5b-triage-agent.md) memuat kontrak data, pengujian, serta integrasi dengan Protect dan Report.
 - Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
-- Perintah CLI di bawah mendokumentasikan antarmuka target yang akan diintegrasikan pada Hari 8:
+- Perintah `run` dan `verify` masih menunggu integrasi.
+
+Untuk menguji Lapisan 5b secara luring dengan data sintetis, jalankan dari akar repo di PowerShell dengan Python 3.11+.
+
+```powershell
+$env:PYTHONPATH = "src"
+$caseDir = python scripts/demo_agent.py
+python -m nfp triage --case $caseDir --ai-mode off
+python -m nfp ask --case $caseDir --query "frame 7" --ai-mode off
+```
+
+Hasil triase memuat tiga sitasi valid dan satu sitasi yang ditolak. Setiap sesi disimpan di folder baru di luar kasus. Mode `local` mencoba Ollama di loopback dan kembali ke aturan luring bila gagal. Mode `api` beralih ke `off` karena API eksternal dinonaktifkan.
+
+Contoh penggunaan setelah integrasi seluruh modul
 
 ```bash
 # 1. Jalankan pipeline (rencana CLI; default --ai-mode local, fallback otomatis ke off bila Ollama mati)
@@ -204,7 +217,7 @@ Mesin virtual gratis Azure for Students (B1s, B2pts v2, B2ats v2) hanya memiliki
 
 ## Struktur Repositori
 
-Struktur di bawah adalah tata letak yang dibakukan untuk pengembangan empat domain paralel. Yang **sudah ada**: `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, `docs/`. Sisanya target.
+Struktur berikut mencakup tata letak target untuk empat domain. Kode, skema, dan pengujian Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul lain di `src/nfp/` menunggu integrasi.
 
 ```text
 network-forensics-fp-kelompok3-fordig/
@@ -230,8 +243,10 @@ network-forensics-fp-kelompok3-fordig/
   schemas/                 # Skema JSON kontrak antarmodul & fixture uji
   tests/
     unit/                  # Uji unit tiap modul
+    integration/           # Pemetaan paket Lapisan 5b dengan log Zeek dan TShark
     eval/                  # Generator PCAP sintetis & evaluasi answer_key.yaml (Oscaryavat)
   scripts/
+    demo_agent.py          # Pembangkit artefak sintetis 5b tanpa PCAP atau layanan eksternal
     build_proposal_pdf.py  # Skrip pembangkit PDF rencana proyek akhir
   docs/                    # Ringkasan teknis satu halaman per domain modul, diagram arsitektur
     adr/                   # Architecture Decision Records (keputusan desain + alasannya)
