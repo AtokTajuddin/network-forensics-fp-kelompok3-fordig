@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from .model import MAX_CALLS
+from .model import MAX_CALLS, Ollama
 from .runner import run_triage
 from .verifier import DATA_ERRORS
 
@@ -50,8 +50,9 @@ def cmd_agent(args):
             out = root
         else:
             out = args.out or root.with_name(f"{root.name}-5b-{uuid4().hex[:12]}")
+        model = Ollama()
         report = run_triage(
-            root, out, ai_mode=args.ai_mode, query=getattr(args, "query", None), custody=custody
+            root, out, ai_mode=args.ai_mode, query=getattr(args, "query", None), custody=custody, model=model
         )
     except ModuleNotFoundError:
         print("Modul 2 belum tersedia. Gunakan --out di luar kasus.", file=sys.stderr)
@@ -60,7 +61,11 @@ def cmd_agent(args):
         print(f"Triase gagal ({exc}).", file=sys.stderr)
         return 2
 
-    source = "Ollama lokal" if report["mode"] == "local" else "Aturan luring"
+    source = (
+        f"Ollama lokal {model.tag} ({len(model.inference)} respons)"
+        if report["mode"] == "local"
+        else "Aturan luring"
+    )
     print(f"{source} | mode {report['mode']} | {report['tool_calls']} dari {MAX_CALLS} panggilan tool")
     if report["status"] != "ok":
         print(report["status"])
