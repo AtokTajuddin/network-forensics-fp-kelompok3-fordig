@@ -20,7 +20,14 @@ KEYWORDS = {
 FRAME = re.compile(
     r"\b(?:frame(?:\.number)?|paket|bingkai)[ #:=]+(?:(?:nomor|no\.?|ke)[ #:\-]*)?(\d+)\b", re.IGNORECASE
 )
+PROFILE = re.compile(
+    r"\b(?:identitas|profil|akun|pengguna|username|hostname|mac|nama (?:host|komputer|perangkat))\b",
+    re.IGNORECASE,
+)
 FIRST = re.compile(r"\b(?:pertama|awal|terawal|first|earliest|mula-mula)\b", re.IGNORECASE)
+TARGETS = re.compile(
+    r"\b(?:diincar|diminta|ditargetkan|sasaran data|target data|dicoba dicuri)\b", re.IGNORECASE
+)
 LAST = re.compile(r"\b(?:terakhir|terbaru|latest|last|paling akhir|paling baru)\b", re.IGNORECASE)
 
 
@@ -88,6 +95,8 @@ def _scope(tools, alerts, text):
     # Domain seperti dns.example dan ID seperti TLS-4 bukan kata kunci kategori.
     words = re.sub(r"[\w-]+(?:\.[\w-]+)+|\b\w+-\d+\b", " ", text)
     kinds = {k for k, pattern in KEYWORDS.items() if re.search(pattern, words, re.IGNORECASE)}
+    if TARGETS.search(text):
+        kinds = {"external_tcp", "data_exfiltration", "c2_beacon"}
     if re.search(r"tunnel|terowongan", words, re.IGNORECASE):
         kinds.discard("dns_query")
         kinds.add("dns_tunneling")
@@ -98,6 +107,7 @@ def _scope(tools, alerts, text):
         or kinds
         or ids
         or hosts
+        or PROFILE.search(text)
         or re.search(
             r"\b(alert|linimasa|timeline|ringkas|triase|temuan|kronologi|urutan|kejadian|aktivitas|koneksi|komunikasi)\b",
             text,

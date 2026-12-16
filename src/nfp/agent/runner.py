@@ -6,10 +6,10 @@ from http.client import HTTPException
 from pathlib import Path
 from time import time
 
-from .correlation import chronological
+from .correlation import attach_profile, attach_targets, chronological
 from .evidence import utc
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
-from .query import answer, requested_frame, scope_for_request
+from .query import PROFILE, TARGETS, answer, requested_frame, scope_for_request
 from .tools import TOOLS, CaseTools
 from .verifier import DATA_ERRORS
 
@@ -88,6 +88,14 @@ class _Session:
         ordered = chronological(
             answer(self.tools, alerts if chosen is None else chosen, query, selected), self.tools.data
         )
+        for finding in ordered:
+            if query and finding["verified"]:
+                if PROFILE.search(query):
+                    attach_profile(self.tools.data, finding)
+                if TARGETS.search(query):
+                    attach_targets(self.tools.data, finding)
+                    if "target_evidence" not in finding:
+                        finding["claim"] += " Tidak ada indikator kategori data yang dapat dikonfirmasi."
         verified = sum(f["verified"] for f in ordered)
         report = {
             "requested_mode": ai_mode,

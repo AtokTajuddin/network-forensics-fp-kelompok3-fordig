@@ -1,10 +1,76 @@
 """Korelasi memakai sitasi yang telah diverifikasi. Selisih waktu dalam detik UTC."""
 
+import re
 from ipaddress import ip_address
 
-from .evidence import domain_key, epoch
+from .evidence import domain_key, epoch, flow, span
 
 WINDOW = 1800
+TARGET_CLASSES = {
+    "desktop": "berkas Desktop",
+    "documents": "berkas Documents",
+    "browsers": "data peramban",
+    "wallets": "dompet digital",
+    "api_keys": "kunci API",
+    "logins": "informasi login",
+    "camera": "kamera",
+    "audio": "audio",
+}
+PROFILE_FIELDS = {
+    "hostname": ("nbns_name", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", "Host"),
+    "username": ("kerberos_client", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", "Akun"),
+    "mac": ("src_mac", r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", "MAC"),
+}
+
+
+def attach_profile(data, finding):
+    """Tampilkan identitas hanya pada permintaan eksplisit dengan bukti paket sumber."""
+    hosts = [h for h in data.hosts if h.get("ip") == finding["src"]]
+    if len(hosts) != 1 or not isinstance(hosts[0].get("profile_frames"), dict):
+        return
+    host = hosts[0]
+    for key, (column, pattern, label) in PROFILE_FIELDS.items():
+        n = host["profile_frames"].get(key)
+        value = host.get(key)
+        if type(n) is not int or n < 1 or not isinstance(value, str) or not re.fullmatch(pattern, value):
+            continue
+        packets = list(data.packets(numbers=[n]))
+        if len(packets) != 1:
+            continue
+        packet = packets[0]
+        if packet["src_ip"] != finding["src"] or packet.get(column) != value:
+            continue
+        if abs(epoch(packet["ts_utc"]) - epoch(finding["start_utc"])) > WINDOW:
+            continue
+        finding.setdefault("host_evidence", {})[key] = {"value": value, "frame_number": n}
+        finding["citations"].extend([value, f"frame {n}"])
+        finding["claim"] += f" {label} {value} (frame {n})."
+
+
+def attach_targets(data, finding):
+    """Indikator terstruktur dari indeks, tanpa mengirim isi paket ke model."""
+    conn = data.connection(finding["zeek_uid"])
+    (src, port), (peer, _) = flow(conn)
+    start, end = span(conn)
+    facts = {}
+    for p in data.packets(ip=src, port=port):
+        labels = p.get("target_classes")
+        if not labels or not isinstance(labels, str) or len(labels) > 256 or p["src_ip"] != peer:
+            continue
+        if not (start <= epoch(p["ts_utc"]) <= end and data.belongs(p, conn)):
+            continue
+        items = set(labels.split(","))
+        if not items <= TARGET_CLASSES.keys():
+            continue
+        for name in sorted(items):
+            facts.setdefault(name, p["frame_number"])
+    if facts:
+        finding["target_evidence"] = facts
+        listing = ", ".join(f"{TARGET_CLASSES[k]} (frame {v})" for k, v in facts.items())
+        finding["claim"] += (
+            f" Indikator permintaan data meliputi {listing}. Keberhasilan transfer belum terbukti."
+        )
+        finding["citations"].extend(f"frame {n}" for n in sorted(set(facts.values())))
 
 
 def _resolutions(data, f):

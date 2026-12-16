@@ -110,6 +110,33 @@ class GroundingTests(unittest.TestCase):
         self.assertNotIn("MARKER_PRIVATE", trace)
         self.assertIn("ditolak", trace)
 
+    def test_host_metadata_needs_matching_source_frame(self):
+        p = self.case / "hosts.json"
+        p.write_text(
+            json.dumps(
+                [
+                    {
+                        "ip": "10.0.0.7",
+                        "hostname": "LAB-07",
+                        "mac": "00:11:22:33:44:55",
+                        "username": "student",
+                        "profile_frames": {"hostname": 1, "mac": 1, "username": 7},
+                    }
+                ]
+            )
+        )
+        with closing(sqlite3.connect(self.case / "packets.sqlite")) as db, db:
+            for col in ("src_mac", "nbns_name", "kerberos_client"):
+                db.execute(f"ALTER TABLE packets ADD COLUMN {col} TEXT")
+            db.execute(
+                "UPDATE packets SET src_mac='00:11:22:33:44:55',nbns_name='LAB-07' WHERE frame_number=1"
+            )
+            db.execute("UPDATE packets SET kerberos_client='student' WHERE frame_number=7")
+        profile = self.ask("Identitas perangkat paket 5")["findings"][0]["host_evidence"]
+        self.assertEqual(set(profile), {"hostname", "mac"})
+        self.assertEqual(profile["hostname"]["frame_number"], 1)
+        self.assertNotIn("host_evidence", self.ask("paket 5")["findings"][0])
+
     def test_relations_require_verified_rows_and_expire(self):
         def repeat(seconds):
             p = self.case / "alerts.json"
@@ -154,6 +181,21 @@ class GroundingTests(unittest.TestCase):
         with path.open("a") as fp:
             fp.write(json.dumps({**second, "host": "ambiguous.example"}) + "\n")
         self.assertNotIn("domain", self.ask("paket 5")["findings"][0])
+
+    def test_target_labels_require_reply_on_same_connection(self):
+        with closing(sqlite3.connect(self.case / "packets.sqlite")) as db, db:
+            db.execute("ALTER TABLE packets ADD COLUMN target_classes TEXT")
+            db.execute("UPDATE packets SET target_classes='camera' WHERE frame_number=8")
+            db.execute("UPDATE packets SET target_classes='audio' WHERE frame_number=5")
+            db.execute("UPDATE packets SET target_classes='logins,UNTRUSTED' WHERE frame_number=9")
+        result = self.ask("Data apa yang diincar?")["findings"][0]
+        self.assertNotIn("target_evidence", result)
+        self.assertNotIn("UNTRUSTED", result["claim"])
+        with closing(sqlite3.connect(self.case / "packets.sqlite")) as db, db:
+            db.execute("UPDATE packets SET target_classes='documents,browsers' WHERE frame_number=9")
+        item = self.ask("Data apa yang diincar?")["findings"][0]
+        self.assertEqual(item["target_evidence"], {"documents": 9, "browsers": 9})
+        self.assertNotIn("target_evidence", self.ask("paket 8")["findings"][0])
 
     def test_resolution_requires_matching_name_time_ip_and_source(self):
         data = CaseTools(self.case).data

@@ -16,6 +16,14 @@
   },
   "$defs": {
     "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hostFact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["value", "frame_number"],
+      "properties": {
+        "value": {"type": "string", "minLength": 1, "maxLength": 64},
+        "frame_number": {"type": "integer", "minimum": 1}
+      }
+    },
     "finding": {
       "type": "object",
       "additionalProperties": false,
@@ -28,12 +36,25 @@
         "citations": {"type": "array", "items": {"type": "string"}},
         "alert_id": {"type": "string"},
         "previous_alert_id": {"type": "string"},
+        "target_evidence": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"enum": ["desktop", "documents", "browsers", "wallets", "api_keys", "logins", "camera", "audio"]},
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        },
         "relation": {
           "type": "object", "additionalProperties": false,
           "required": ["basis", "elapsed_seconds"],
           "properties": {
             "basis": {"enum": ["connection", "sha256", "dns_resolution", "domain", "destination", "sequence"]},
             "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}
+          }
+        },
+        "host_evidence": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "hostname": {"$ref": "#/$defs/hostFact"},
+            "username": {"$ref": "#/$defs/hostFact"},
+            "mac": {"$ref": "#/$defs/hostFact"}
           }
         },
         "start_utc": {"type": "string", "format": "date-time", "pattern": "Z$"},
@@ -53,7 +74,7 @@
         "properties": {"citations": {"minItems": 5}}
       },
       "else": {
-        "not": {"required": ["relation"]},
+        "not": {"anyOf": [{"required": ["relation"]}, {"required": ["host_evidence"]}, {"required": ["target_evidence"]}]},
         "required": ["reason"],
         "properties": {
           "claim": {"const": "TIDAK TERVERIFIKASI"},

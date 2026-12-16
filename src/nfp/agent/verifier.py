@@ -79,7 +79,9 @@ def _render(data, alert, uid, frame, extras):
     names = {
         h["hostname"]
         for h in data.hosts
-        if h["ip"] == src and re.fullmatch(r"[\w.-]{1,253}", h.get("hostname") or "")
+        if h["ip"] == src
+        and not h.get("profile_frames")
+        and re.fullmatch(r"[\w.-]{1,253}", h.get("hostname") or "")
     }
     origin = f"{src} ({next(iter(names))})" if len(names) == 1 else src
     claim = f"{alert['start_utc']} | Indikasi {label} pada koneksi dari {origin} ke {dst}."

@@ -247,11 +247,14 @@ class Evidence:
             if not {frame, "ts_utc", "src_ip", "dst_ip", "src_port", "dst_port", "proto"} <= fields:
                 raise ValueError("Skema packets.sqlite tidak sesuai kontrak.")
             uid = ", zeek_uid" if "zeek_uid" in fields else ""
+            profile = "".join(
+                f", {k}" for k in ("src_mac", "nbns_name", "kerberos_client", "target_classes") if k in fields
+            )
             stream_field = "tcp_stream" if "tcp_stream" in fields else "tcp.stream"
             stream_col = f', "{stream_field}" AS tcp_stream' if stream_field in fields else ""
             sql = (
                 f'SELECT "{frame}" AS frame_number, ts_utc, src_ip, dst_ip, src_port, dst_port, proto'
-                f"{uid}{stream_col} FROM packets WHERE "
+                f"{uid}{stream_col}{profile} FROM packets WHERE "
             )
             if stream is not None:
                 if not stream_col:
