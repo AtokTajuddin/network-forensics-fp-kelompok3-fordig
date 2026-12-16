@@ -1,0 +1,126 @@
+"""Orkestrator tepercaya. Hanya lapisan ini yang menulis hasil dan mendaftarkan hash."""
+
+import hashlib
+import json
+from http.client import HTTPException
+from pathlib import Path
+from time import time
+
+from .evidence import utc
+from .model import MAX_CALLS, PAGE_SIZE, ollama, select
+from .query import answer
+from .tools import CaseTools
+from .verifier import DATA_ERRORS, chronological
+
+
+class _Session:
+    def __init__(self, tools):
+        self.tools = tools
+        self.events = []
+        self.visible = {}
+
+    def call(self, name, args):
+        if len(self.events) >= MAX_CALLS:
+            raise ValueError("Batas delapan pemanggilan tool.")
+        event = {
+            "event": "tool",
+            "step": len(self.events) + 1,
+            "ts_utc": utc(time()),
+            "tool": name,
+            "args": args,
+            "status": "ditolak",
+        }
+        self.events.append(event)
+        result = self.tools.call(name, args)
+        if name == "query_alerts":
+            self.visible.update((a["alert_id"], a) for a in result[:PAGE_SIZE])
+        event.update(
+            status="ok", count=len(result) if isinstance(result, list) else len(result["frame_number"])
+        )
+        return result
+
+    def analyze(self, query, ai_mode, model):
+        mode, status = ai_mode, "ok"
+        selected = None
+        alerts = self.call("query_alerts", {"limit": PAGE_SIZE if mode == "local" else 100})
+        if not alerts:
+            mode, status = "off", "Tidak ada alert."
+        elif mode == "api":
+            mode, status = "off", "API eksternal dinonaktifkan. Triase berbasis aturan."
+        elif mode == "local":
+            try:
+                selected = select(query, alerts, self.call, model)
+                alerts = list(self.visible.values())
+            except (*DATA_ERRORS, HTTPException, RecursionError):
+                mode, status = "off", "Ollama tidak tersedia atau respons ditolak. Triase berbasis aturan."
+        total = len(self.tools.data.alerts)
+        if mode == "off":
+            while len(alerts) < total and len(self.events) < MAX_CALLS:
+                alerts.extend(self.call("query_alerts", {"limit": 100, "offset": len(alerts)}))
+        ordered = chronological(answer(self.tools, alerts, query, selected))
+        verified = sum(f["verified"] for f in ordered)
+        report = {
+            "requested_mode": ai_mode,
+            "mode": mode,
+            "status": status,
+            "query": query,
+            "tool_calls": len(self.events),
+            "truncated": len(alerts) < total,
+            "findings": ordered,
+        }
+        self.events.append(
+            {
+                "event": "finish",
+                "ts_utc": utc(time()),
+                "mode": mode,
+                "status": status,
+                "verified": verified,
+                "rejected": len(ordered) - verified,
+            }
+        )
+        return report
+
+
+def _check_open(tools, custody):
+    # Jangan menulis menggunakan handle log kedaluwarsa, walau diberikan lewat API Python.
+    from nfp.protect.chain import read_chain
+
+    entries, problems, head = read_chain(tools.data.path("custody.jsonl").read_bytes())
+    if problems or not entries or head != custody.head or entries[-1]["action"] == "case_closed":
+        raise ValueError("Custody rusak, berubah, atau sudah ditutup.")
+
+
+def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=None):
+    """Tulis sesi baru di luar kasus, atau daftarkan hasil pada CustodyLog yang masih terbuka."""
+    tools = CaseTools(case)
+    root = tools.data.root
+    out = Path(out).resolve()
+    if ai_mode not in ("local", "api", "off"):
+        raise ValueError("Mode AI tidak dikenal.")
+    if query is not None and (not query.strip() or len(query) > 2000):
+        raise ValueError("Pertanyaan harus 1..2000 karakter.")
+    if custody is not None:
+        if query is not None or out != root or custody.case_dir != root:
+            raise ValueError("Custody hanya untuk triase di direktori kasus yang sama.")
+        _check_open(tools, custody)
+    elif out.is_relative_to(root):
+        raise ValueError("Pilih direktori hasil di luar kasus.")
+
+    trace_path, findings_path = out / "agent_trace.jsonl", out / "agent_findings.json"
+    if any(p.exists() or p.is_symlink() for p in (trace_path, findings_path)):
+        raise ValueError("Hasil sudah ada. Pilih direktori sesi baru.")
+    session = _Session(tools)
+    report = session.analyze(query, ai_mode, model or ollama)
+    trace = "".join(json.dumps(e, allow_nan=False) + "\n" for e in session.events).encode()
+    report["trace_sha256"] = hashlib.sha256(trace).hexdigest()
+    findings = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+
+    if custody is not None:
+        _check_open(tools, custody)
+    out.mkdir(parents=True, exist_ok=True)
+    for path, data in ((trace_path, trace), (findings_path, findings)):
+        with path.open("xb") as stream:
+            stream.write(data)
+        if custody is not None:
+            custody.register_artifact(path, module="agent")
+    return report
