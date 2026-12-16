@@ -8,6 +8,7 @@ from time import time
 
 from .correlation import attach_profile, attach_targets, chronological
 from .evidence import utc
+from .handoff import check_artifacts, verify_handoff
 from .model import DETAILED_LIMIT, MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import PROFILE, TARGETS, answer, requested_frame, scope_for_request
 from .tools import TOOLS, CaseTools
@@ -126,6 +127,7 @@ def _check_open(tools, custody):
     entries, problems, head = read_chain(tools.data.path("custody.jsonl").read_bytes())
     if problems or not entries or head != custody.head or entries[-1]["action"] == "case_closed":
         raise ValueError("Custody rusak, berubah, atau sudah ditutup.")
+    check_artifacts(tools.data, entries)
 
 
 def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=None):
@@ -166,4 +168,6 @@ def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=No
             stream.write(data)
         if custody is not None:
             custody.register_artifact(path, module="agent")
+    if custody is not None:
+        verify_handoff(root, expected_head=custody.head)
     return report
