@@ -8,10 +8,24 @@ import unittest
 from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from nfp.agent import CaseTools, run_triage, verify_candidate
 from nfp.agent.cli import main
 from scripts.demo_agent import make_case
+
+
+def chat_response(content, tag="qwen2.5:1.5b", **fields):
+    response = Mock(status=200)
+    body = {
+        "model": tag,
+        "message": {"role": "assistant", "content": json.dumps(content)},
+        "done": True,
+        "eval_count": 12,
+        **fields,
+    }
+    response.read.return_value = json.dumps(body).encode()
+    return response
 
 
 def snapshot(root):
@@ -264,14 +278,9 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(result["findings"][0]["verified"])
 
     def test_realistic_model_transport(self):
-        from unittest.mock import patch
-
         with patch("nfp.agent.model.HTTPConnection") as http:
-            response = http.return_value.getresponse.return_value
-            response.status = 200
-            response.read.return_value = json.dumps(
-                {"message": {"content": json.dumps({"findings": [self.citation]})}}
-            ).encode()
+            response = chat_response({"findings": [self.citation]}, "qwen2.5:7b")
+            http.return_value.getresponse.return_value = response
             result = run_triage(self.case, self.root / "api-mock")
             self.assertTrue(result["findings"][0]["verified"])
             http.assert_called_once_with("127.0.0.1", 11434, timeout=20)
@@ -282,6 +291,17 @@ class AgentTests(unittest.TestCase):
             result = run_triage(self.case, self.root / "redirect")
             self.assertEqual(result["mode"], "off")
             self.assertEqual(http.return_value.request.call_count, 2)
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_incomplete_or_unexpected_model_is_not_reported_as_local(self, http):
+        # Sitasi valid agar penolakan hanya bergantung pada metadata respons.
+        reply = {"findings": [self.citation]}
+        for i, fields in enumerate([{"done": False}, {"done_reason": "length"}, {"model": "unknown"}]):
+            http.return_value.getresponse.return_value = chat_response(reply, "qwen2.5:7b", **fields)
+            result = run_triage(self.case, self.root / str(i))
+            self.assertEqual(result["mode"], "off")
+            self.assertTrue(result["findings"][0]["verified"])
+        self.assertEqual(http.return_value.request.call_count, 3)
 
     def test_bad_input_does_not_leave_partial_files(self):
         (self.case / "alerts.json").write_text("not json")

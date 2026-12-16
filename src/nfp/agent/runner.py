@@ -7,7 +7,7 @@ from pathlib import Path
 from time import time
 
 from .evidence import utc
-from .model import MAX_CALLS, PAGE_SIZE, ollama, select
+from .model import MAX_CALLS, PAGE_SIZE, Ollama, select
 from .query import answer
 from .tools import CaseTools
 from .verifier import DATA_ERRORS, chronological
@@ -110,7 +110,9 @@ def run_triage(case, out, *, query=None, ai_mode="local", custody=None, model=No
     if any(p.exists() or p.is_symlink() for p in (trace_path, findings_path)):
         raise ValueError("Hasil sudah ada. Pilih direktori sesi baru.")
     session = _Session(tools)
-    report = session.analyze(query, ai_mode, model or ollama)
+    if model is None:
+        model = Ollama()
+    report = session.analyze(query, ai_mode, model)
     trace = "".join(json.dumps(e, allow_nan=False) + "\n" for e in session.events).encode()
     report["trace_sha256"] = hashlib.sha256(trace).hexdigest()
     findings = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
