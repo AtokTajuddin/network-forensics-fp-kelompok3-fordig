@@ -1,8 +1,9 @@
-"""Antarmuka baris perintah. Baru `nfp verify` dan `nfp report`; `run` dan `ask` menyusul saat integrasi."""
+"""Antarmuka baris perintah: `nfp verify`, `nfp report`, `nfp triage`, dan `nfp ask`; `run` menyusul saat integrasi."""
 import argparse
 import sys
 from pathlib import Path
 
+from nfp.agent.cli import register_commands
 from nfp.protect import CustodyError, CustodyLog, verify_case
 
 
@@ -68,6 +69,8 @@ def main(argv=None):
     r.add_argument("--evidence-dir", type=Path, help="lokasi bukti asli kalau sudah dipindah")
     r.add_argument("--out", type=Path, help="tulis di luar direktori kasus, tanpa dicatat di log")
     r.set_defaults(func=cmd_report)
+
+    register_commands(sub)
 
     args = parser.parse_args(argv)
     return args.func(args)
