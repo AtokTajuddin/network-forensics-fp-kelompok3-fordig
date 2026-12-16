@@ -170,9 +170,12 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
 Status implementasi saat ini:
-- Lapisan 5b menyediakan `nfp triage` untuk menyusun linimasa dan `nfp ask` untuk menelusuri bukti. [Panduan triase dan verifikasi sitasi](docs/l5b-triage-agent.md) memuat kontrak data, pengujian, serta integrasi dengan Protect dan Report.
+- `src/nfp/protect/` (Modul 2) dan `nfp verify` sudah berjalan dengan pustaka standar Python.
+- `src/nfp/report/` (Modul 5) sudah menghasilkan `timeline.html` dan `report.pdf` lewat `python -m nfp report --case <direktori>` (memerlukan `pip install -r requirements.txt`; contoh artefak ada di `tests/fixtures/kasus_contoh/`).
+- `src/nfp/agent/` (Lapisan 5b) sudah terhubung pada CLI bersama lewat `nfp triage` dan `nfp ask`. [Panduan triase dan verifikasi sitasi](docs/l5b-triage-agent.md) memuat kontrak data, pengujian, serta integrasi dengan Protect dan Report.
 - Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
-- Perintah `run` dan `verify` masih menunggu integrasi.
+- Modul `collect`, `extract`, `detect`, dan perintah `nfp run` masih menunggu integrasi.
+- Selama belum ada paket instalasi, set `PYTHONPATH=src` sebelum menjalankan `python -m nfp`. Uji unit dan integrasi lokal: `python -m unittest discover -s tests/unit` dan `python -m unittest discover -s tests/integration -p test_agent_team.py`.
 
 Untuk menguji Lapisan 5b secara luring dengan data sintetis, jalankan dari akar repo di PowerShell dengan Python 3.11+.
 
@@ -185,7 +188,7 @@ python -m nfp ask --case $caseDir --query "frame 7" --ai-mode off
 
 Hasil triase memuat tiga sitasi valid dan satu sitasi yang ditolak. Setiap sesi disimpan di folder baru di luar kasus. Mode `local` mencoba Ollama di loopback dan kembali ke aturan luring bila gagal. Mode `api` beralih ke `off` karena API eksternal dinonaktifkan.
 
-Contoh penggunaan setelah integrasi seluruh modul
+Contoh penggunaan setelah integrasi seluruh modul:
 
 ```bash
 # 1. Jalankan pipeline (rencana CLI; default --ai-mode local, fallback otomatis ke off bila Ollama mati)
@@ -217,7 +220,7 @@ Mesin virtual gratis Azure for Students (B1s, B2pts v2, B2ats v2) hanya memiliki
 
 ## Struktur Repositori
 
-Struktur berikut mencakup tata letak target untuk empat domain. Kode, skema, dan pengujian Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul lain di `src/nfp/` menunggu integrasi.
+Struktur berikut mencakup tata letak target untuk empat domain. Modul 2 (Protect), Modul 5 (Report), CLI bersama, dan Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul `collect`, `extract`, dan `detect` di `src/nfp/` menunggu integrasi.
 
 ```text
 network-forensics-fp-kelompok3-fordig/

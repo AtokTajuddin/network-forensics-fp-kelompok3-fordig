@@ -1,0 +1,10 @@
+{
+  "findings": [
+    {"tactic": "Command and Control", "attack": ["T1071.001"], "verified": true,
+     "claim": "DESKTOP-CONTOH menghubungi 198.51.100.23 setiap 60 detik selama satu jam setelah mengunduh berkas eksekusi.",
+     "citations": ["CsinT1a1", "frame 512", "10.11.4.101"]},
+    {"tactic": "Lateral Movement", "attack": ["T1021"], "verified": false,
+     "claim": "KLAIM-DITOLAK: penyerang berpindah ke LAPTOP-CONTOH lewat SMB.",
+     "citations": ["CtidakAda9"]}
+  ]
+}
