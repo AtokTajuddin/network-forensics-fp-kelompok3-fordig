@@ -31,9 +31,11 @@ Pada kasus sintetis, tiga sitasi cocok dan satu ditolak. Frame 7 terkait dengan 
 | `lookup_packets` | Tabel `packets` di `packets.sqlite` berisi `frame_number` atau `"frame.number"`, `ts_utc`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, dan protokol transport `proto`. Kolom opsional `zeek_uid`, `tcp_stream` atau `"tcp.stream"`. |
 | `get_http_object_meta` | `http_objects/index.json` atau `http_objects/metadata.json` berisi daftar metadata objek. Hubungkan hash dengan koneksi lewat `zeek_uid`. |
 
-Mode `local` memakai [Ollama](https://docs.ollama.com/api/chat) dengan `qwen2.5:7b` pada `127.0.0.1:11434`. Model memilih operasi atau mengusulkan referensi terstruktur. Jika layanan gagal atau format aksi tidak valid, sesi beralih ke pencarian luring. Mode `off` langsung memakai aturan. Mode `api` juga beralih ke `off` karena API eksternal dinonaktifkan.
+Mode `local` menghubungi [Ollama](https://docs.ollama.com/api/chat) di `127.0.0.1:11434`. Agen mencoba `qwen2.5:7b` terlebih dahulu. Hanya jika server mengembalikan HTTP 404, agen mencoba `qwen2.5:1.5b`. Agen tidak mengunduh model. Jika server gagal, waktu tunggu habis, atau format aksi ditolak, sesi beralih ke pencarian luring. Mode `off` langsung memakai aturan. Mode `api` juga beralih ke `off` karena API eksternal dinonaktifkan.
 
-Batas delapan panggilan per sesi mencakup pencarian alert awal. Setiap panggilan mengembalikan maksimal 100 baris dan model menerima hingga 20 baris per observasi. Periksa `truncated` untuk mengetahui apakah semua alert telah tersedia dalam sesi.
+Saat menjalankan `ask`, model dapat meminta operasi baca atau mengusulkan sitasi. Jika pertanyaan menyebut satu nomor frame, agen menyaring alert sebelum membagi halaman. Untuk `triage` dengan lebih dari empat alert, model memilih indeks baris dari ringkasan berisi tipe, tingkat keparahan, skor dan nomor paket pertama. Verifikator kemudian mencari pasangan UID dan paket yang sesuai dari sumber lengkap untuk setiap baris pilihan. Jika pemilihan satu halaman gagal, agen membuang pilihan parsial dan memakai aturan luring sesuai sisa batas panggilan.
+
+Batas delapan panggilan per sesi mencakup pencarian awal. Setiap panggilan mengembalikan maksimal 100 baris dan model menerima hingga 20 baris per observasi. Periksa `truncated` untuk mengetahui apakah sesi mencakup seluruh alert dalam lingkup pencarian. Model dapat memilih hanya sebagian dari baris yang dilihatnya.
 
 ## Verifikasi dan audit
 
@@ -41,6 +43,7 @@ Batas delapan panggilan per sesi mencakup pencarian alert awal. Setiap panggilan
 
 - `agent_findings.json` mengikuti [skema hasil](../schemas/agent_findings.schema.json). Setiap klaim yang ditolak memuat `verified: false` beserta alasan. Report hanya menampilkan klaim dengan `verified: true`.
 - `agent_trace.jsonl` mencatat waktu UTC, tool, argumen, status dan jumlah hasil. Cocokkan SHA-256 berkas ini dengan `trace_sha256` di temuan dan catatan custody jika tersedia.
+- Pada peristiwa `finish`, `inference` memuat nama model, SHA-256 isi respons dan statistik yang dikirim Ollama. `eval_count` menghitung token keluaran dan `total_duration` memakai nanodetik. `rows` mencatat pilihan per halaman untuk triase massal. Sesi yang sempat menerima respons masih bisa gagal kemudian. Periksa `mode` akhir untuk membedakannya dari sesi luring.
 
 ## Integrasi Protect dan Report
 
@@ -80,3 +83,15 @@ python tests/integration/check_agent_pcap.py --pcap cases/quickstart.pcap \
 ```
 
 Uji ini memeriksa dua koneksi yang mencakup 20 paket, filter permintaan HTTP di frame 4 dan 14, serta SHA-256 rekaman sebelum dan sesudah pemrosesan. Dua observasi HTTP menggantikan keluaran Modul 4 sehingga uji ini belum mengukur akurasi detektor.
+
+### Uji integrasi dengan Ollama aktif
+
+Setelah uji PCAP di atas, jalankan [Ollama](https://docs.ollama.com/windows). Unduh satu model saat persiapan jika belum tersedia. Inferensi berikutnya cukup memakai server lokal.
+
+```powershell
+ollama pull qwen2.5:1.5b
+$env:PYTHONPATH = "src"
+python tests/integration/check_agent_ollama.py --case cases/quick-check/case --frame 14
+```
+
+Untuk menguji triase penuh, hilangkan `--frame 14`. Gunakan kasus regresi yang memang diharapkan menghasilkan sitasi sama dengan aturan luring. Setiap uji menyimpan dua sesi baru di luar kasus. Uji gagal jika terjadi fallback, jumlah token atau durasi tidak tersedia, hash trace tidak cocok, cakupan terpotong, atau temuan berbeda dari acuan. Kecocokan sitasi tidak mengukur akurasi deteksi serangan.
