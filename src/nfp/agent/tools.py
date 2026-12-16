@@ -16,7 +16,7 @@ from .evidence import (
 )
 
 TOOLS = {
-    "query_alerts": "category?, min_score?, host?, limit?, offset?",
+    "query_alerts": "category?, min_score?, host?, frame_number?, limit?, offset?",
     "get_host_profile": "ip_or_hostname",
     "query_zeek": "log_type (conn/dns/http/ssl/files), filter_expr? {uid?,ip?,domain?,start_utc?,end_utc?}, limit?",
     "lookup_packets": "zeek_uid ATAU ip, port, window [start_utc,end_utc], limit?",
@@ -43,7 +43,9 @@ class CaseTools:
             raise ValueError("Tool atau argumen tidak diizinkan.")
         return getattr(self, name)(**args)
 
-    def query_alerts(self, category=None, min_score=0, host=None, limit=20, offset=0):
+    def query_alerts(self, category=None, min_score=0, host=None, limit=20, offset=0, frame_number=None):
+        if frame_number is not None and (type(frame_number) is not int or frame_number < 0):
+            raise ValueError("Nomor frame harus bilangan bulat nonnegatif.")
         if type(min_score) not in (int, float) or not 0 <= min_score <= 100:
             raise ValueError("Skor harus antara 0 dan 100.")
         ips = {host}
@@ -54,6 +56,7 @@ class CaseTools:
                 a
                 for a in self.data.alerts.values()
                 if (not category or a["type"] == category)
+                and (frame_number is None or frame_number in a["frame_number"])
                 and a["score"] >= min_score
                 and (not host or any(endpoint(a[k])[0] in ips for k in ("src", "dst")))
             ),

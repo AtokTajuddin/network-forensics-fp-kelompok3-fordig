@@ -16,12 +16,17 @@ KEYWORDS = {
 }
 
 
+def requested_frame(text):
+    match = re.search(r"\b(?:frame(?:\.number)?|paket)[ #:=]+(\d+)", text, re.IGNORECASE)
+    return int(match[1]) if match else None
+
+
 def _scope(tools, alerts, text):
     kinds = {k for k, pattern in KEYWORDS.items() if re.search(pattern, text, re.IGNORECASE)}
     constraints = {}
-    frame = re.search(r"\b(?:frame(?:\.number)?|paket)[ #:=]+(\d+)", text, re.IGNORECASE)
-    if frame:
-        constraints["frame_number"] = int(frame[1])
+    frame = requested_frame(text)
+    if frame is not None:
+        constraints["frame_number"] = frame
     digest = re.search(r"\b[0-9a-fA-F]{64}\b", text)
     if digest:
         constraints["sha256"] = digest[0].lower()

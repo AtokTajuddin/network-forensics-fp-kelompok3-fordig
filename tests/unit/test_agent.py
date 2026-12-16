@@ -333,6 +333,24 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(result["findings"][0]["verified"])
         self.assertEqual(http.return_value.request.call_count, 3)
 
+    def test_frame_filter_runs_before_pagination(self):
+        path = self.case / "alerts.json"
+        rows = {a["alert_id"]: a for a in json.loads(path.read_text())}
+        first, last = rows["A-01"], rows["A-03"]
+        path.write_text(json.dumps([{**first, "alert_id": f"F{i}"} for i in range(30)] + [last]))
+
+        def pick(messages):
+            rows = json.loads(messages[-1]["content"].removeprefix("query_alerts: "))
+            self.assertEqual([a["alert_id"] for a in rows], ["A-03"])
+            return {"findings": [{"alert_id": "A-03", "zeek_uid": "CdemoTls", "frame_number": 8}]}
+
+        result = run_triage(self.case, self.root / "last", model=pick, query="paket 8")
+        self.assertTrue(result["findings"][0]["verified"])
+        self.assertFalse(result["truncated"])
+        self.assertEqual(self.tools.query_alerts(frame_number=9999), [])
+        with self.assertRaises(ValueError):
+            self.tools.query_alerts(frame_number=True)
+
     def test_bad_input_does_not_leave_partial_files(self):
         (self.case / "alerts.json").write_text("not json")
         target = self.root / "bad"

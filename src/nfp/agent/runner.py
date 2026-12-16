@@ -8,7 +8,7 @@ from time import time
 
 from .evidence import utc
 from .model import MAX_CALLS, PAGE_SIZE, Ollama, select
-from .query import answer
+from .query import answer, requested_frame
 from .tools import CaseTools
 from .verifier import DATA_ERRORS, chronological
 
@@ -42,7 +42,11 @@ class _Session:
     def analyze(self, query, ai_mode, model):
         mode, status = ai_mode, "ok"
         selected = None
-        alerts = self.call("query_alerts", {"limit": PAGE_SIZE if mode == "local" else 100})
+        frame = requested_frame(query or "")
+        filters = {"frame_number": frame} if frame is not None else {}
+        source = self.tools.data.alerts
+        total = len(source) if not filters else sum(frame in a["frame_number"] for a in source.values())
+        alerts = self.call("query_alerts", {"limit": PAGE_SIZE if mode == "local" else 100, **filters})
         if not alerts:
             mode, status = "off", "Tidak ada alert."
         elif mode == "api":
@@ -50,13 +54,12 @@ class _Session:
         elif mode == "local":
             try:
                 selected = select(query, alerts, self.call, model)
-                alerts = list(self.visible.values())
+                alerts = [a for a in self.visible.values() if frame is None or frame in a["frame_number"]]
             except (*DATA_ERRORS, HTTPException, RecursionError):
                 mode, status = "off", "Ollama tidak tersedia atau respons ditolak. Triase berbasis aturan."
-        total = len(self.tools.data.alerts)
         if mode == "off":
             while len(alerts) < total and len(self.events) < MAX_CALLS:
-                alerts.extend(self.call("query_alerts", {"limit": 100, "offset": len(alerts)}))
+                alerts.extend(self.call("query_alerts", {"limit": 100, "offset": len(alerts), **filters}))
         ordered = chronological(answer(self.tools, alerts, query, selected))
         verified = sum(f["verified"] for f in ordered)
         report = {
