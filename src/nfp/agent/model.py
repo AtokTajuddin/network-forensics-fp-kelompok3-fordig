@@ -1,5 +1,6 @@
 """Endpoint tetap. Tidak memakai proxy, redirect, API key, atau alamat dari data kasus."""
 
+import hashlib
 import json
 from http.client import HTTPConnection
 
@@ -56,6 +57,7 @@ class Ollama:
 
     def __init__(self):
         self.tag = None
+        self.inference = []
 
     def __call__(self, messages):
         for tag in (self.tag,) if self.tag else LOCAL_MODELS:
@@ -64,6 +66,12 @@ class Ollama:
                 continue
             self.tag = tag
             content = answer["message"]["content"]
+            stats = {"model": tag, "reply_sha256": hashlib.sha256(content.encode()).hexdigest()}
+            for key in ("prompt_eval_count", "eval_count", "total_duration"):
+                value = answer.get(key)
+                if type(value) is int and value >= 0:
+                    stats[key] = value
+            self.inference.append(stats)
             return json.loads(content)
         raise ValueError("Model lokal belum terpasang.")
 

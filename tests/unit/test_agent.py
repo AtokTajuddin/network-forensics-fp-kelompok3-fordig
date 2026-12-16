@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from nfp.agent import CaseTools, run_triage, verify_candidate
 from nfp.agent.cli import main
+from nfp.agent.model import Ollama
 from scripts.demo_agent import make_case
 
 
@@ -291,6 +292,35 @@ class AgentTests(unittest.TestCase):
             result = run_triage(self.case, self.root / "redirect")
             self.assertEqual(result["mode"], "off")
             self.assertEqual(http.return_value.request.call_count, 2)
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_small_model_after_missing_tag_and_audit(self, http):
+        reply = {"findings": [self.citation]}
+        http.return_value.getresponse.side_effect = [Mock(status=404), chat_response(reply)]
+        out = self.root / "small"
+        result = run_triage(self.case, out, query="frame 5")
+        self.assertEqual(result["mode"], "local")
+        self.assertTrue(result["findings"][0]["verified"])
+        calls = [json.loads(c.args[2]) for c in http.return_value.request.call_args_list]
+        self.assertEqual([c["model"] for c in calls], ["qwen2.5:7b", "qwen2.5:1.5b"])
+        log = (out / "agent_trace.jsonl").read_text()
+        stats = json.loads(log.splitlines()[-1])["inference"][0]
+        self.assertEqual(stats["model"], "qwen2.5:1.5b")
+        self.assertEqual(stats["eval_count"], 12)
+        self.assertEqual(stats["reply_sha256"], hashlib.sha256(json.dumps(reply).encode()).hexdigest())
+        self.assertNotIn("CdemoHttp", log)
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_offline_trace_never_inherits_previous_inference(self, http):
+        http.return_value.getresponse.return_value = chat_response(
+            {"findings": [self.citation]}, "qwen2.5:7b"
+        )
+        model = Ollama()
+        run_triage(self.case, self.root / "live", model=model)
+        out = self.root / "offline"
+        run_triage(self.case, out, ai_mode="off", model=model)
+        self.assertEqual(http.return_value.request.call_count, 1)
+        self.assertNotIn("inference", (out / "agent_trace.jsonl").read_text())
 
     @patch("nfp.agent.model.HTTPConnection")
     def test_incomplete_or_unexpected_model_is_not_reported_as_local(self, http):
