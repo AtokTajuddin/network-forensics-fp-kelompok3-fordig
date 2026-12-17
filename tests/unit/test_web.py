@@ -776,6 +776,213 @@ class TestWebStudioServer(unittest.TestCase):
         self.assertEqual(rej["mismatch"]["checks_failed"], ["packet_not_in_conn"])
         self.assertIn("packet_flow", rej["mismatch"]["observed"])
 
+    def test_v3_fonts_and_logos_serving_and_allowlist(self) -> None:
+        # 1. Local Google Sans & Google Sans Code fonts served with font/ttf & font-src 'self'
+        for font_name in ("GoogleSans-Regular.ttf", "GoogleSans-Bold.ttf", "GoogleSansCode-Regular.ttf"):
+            st, hdrs, body = _http_request(f"{self.base}/static/fonts/{font_name}")
+            self.assertEqual(st, 200, f"Expected 200 for font {font_name}")
+            self.assertEqual(hdrs.get("Content-Type"), "font/ttf")
+            self.assertIn("font-src 'self'", hdrs.get("Content-Security-Policy", ""))
+            self.assertGreater(len(body), 1024)
+
+        # 2. All 12 official brand logos served cleanly
+        logo_mimes = {
+            "its.png": "image/png",
+            "zeek.png": "image/png",
+            "azure.svg": "image/svg+xml",
+            "wireshark.svg": "image/svg+xml",
+            "ollama.svg": "image/svg+xml",
+            "qwen.svg": "image/svg+xml",
+            "python.svg": "image/svg+xml",
+            "sqlite.svg": "image/svg+xml",
+            "docker.svg": "image/svg+xml",
+            "githubactions.svg": "image/svg+xml",
+            "mitre-attack.svg": "image/svg+xml",
+            "stix.svg": "image/svg+xml",
+        }
+        for logo_name, expected_mime in logo_mimes.items():
+            st, hdrs, body = _http_request(f"{self.base}/static/logos/{logo_name}")
+            self.assertEqual(st, 200, f"Expected 200 for logo {logo_name}")
+            self.assertEqual(hdrs.get("Content-Type"), expected_mime)
+            self.assertGreater(len(body), 50)
+
+        # 3. Non-allowlisted / traversal paths strictly blocked
+        for bad_asset in (
+            "/static/fonts/OFL.txt",
+            "/static/fonts/evil.ttf",
+            "/static/fonts/../server.py",
+            "/static/fonts/%2e%2e/server.py",
+            "/static/logos/evil.svg",
+            "/static/logos/../app.js",
+            "/static/logos/%2e%2e/app.js",
+        ):
+            st, _, _ = _http_request(f"{self.base}{bad_asset}")
+            self.assertIn(st, (400, 404), f"Expected 400/404 for {bad_asset}, got {st}")
+
+    def test_v3_azure_workbench_telemetry_endpoint(self) -> None:
+        import nfp.azure_client as az_mod
+
+        fake_wb = {
+            "connected": True,
+            "storage_account": "stnfpkel3ev1212",
+            "subscription_id": "efcd4c84-c375-46a9-8f97-83aaa0376f84",
+            "resource_groups": {"app": "rg-nfp-app", "evidence": "rg-nfp-evidence"},
+            "username": "5027241036@student.its.ac.id",
+            "auth_source": "interactive_browser",
+            "resources": [{"name": "job-nfp", "type": "Microsoft.App/jobs", "location": "indonesiacentral"}],
+            "job_executions": [
+                {
+                    "name": "job-nfp-dcq2v",
+                    "status": "Succeeded",
+                    "start_time": "2026-12-17T10:00:00Z",
+                    "end_time": "2026-12-17T10:00:45Z",
+                    "image": "acrnfpkel3.azurecr.io/nfp-worker:latest",
+                }
+            ],
+            "workbenches": [
+                {
+                    "name": "wb-arya",
+                    "member": "arya",
+                    "location": "indonesiacentral",
+                    "provisioning_state": "Succeeded",
+                    "group_state": "Running",
+                    "container_name": "workbench",
+                    "container_state": "Running",
+                    "cpu": 1.0,
+                    "memory_gb": 1.5,
+                }
+            ],
+            "workbench_logs": {
+                "container_group": "wb-arya",
+                "container": "workbench",
+                "lines": ["[wb-arya] ready", "[wb-arya] zeek 7.0.4"],
+                "line_count": 2,
+                "error": None,
+            },
+            "active_rules": {
+                "detectors_loaded": True,
+                "detectors": {"dns_tunnel": {"min_entropy": 3.5}},
+                "ja4_loaded": True,
+                "ja4_count": 1,
+                "ja4_entries": [{"ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1", "label": "CobaltStrike"}],
+                "error": None,
+            },
+            "error": None,
+        }
+        with mock.patch.object(az_mod, "get_azure_workbench_telemetry", return_value=fake_wb):
+            st, _, body = _http_request(f"{self.base}/api/azure/workbench")
+        self.assertEqual(st, 200)
+        data = json.loads(body)
+        self.assertTrue(data["connected"])
+        self.assertEqual(data["job_executions"][0]["name"], "job-nfp-dcq2v")
+        self.assertEqual(data["workbenches"][0]["name"], "wb-arya")
+        self.assertEqual(data["workbench_logs"]["lines"][0], "[wb-arya] ready")
+        self.assertEqual(data["active_rules"]["ja4_count"], 1)
+
+        # Honest offline fallback on exception
+        with mock.patch.object(az_mod, "get_azure_workbench_telemetry", side_effect=RuntimeError("az login diperlukan")):
+            st_off, _, off_body = _http_request(f"{self.base}/api/azure/workbench")
+        self.assertEqual(st_off, 200)
+        off = json.loads(off_body)
+        self.assertFalse(off["connected"])
+        self.assertIn("az login", off["error"])
+
+    def test_v3_case_detail_terminal_views_and_azure_run_log(self) -> None:
+        case_id = self._run_synthetic_case("v3-terminal")
+        case_dir = self.cases_dir / case_id
+        azure_dir = case_dir / "azure"
+        azure_dir.mkdir(exist_ok=True)
+        (azure_dir / "run.json").write_text(
+            json.dumps({"case_id": case_id, "blob": f"evidence/{case_id}/sample.pcap", "job": "job-nfp-dcq2v"}),
+            encoding="utf-8",
+        )
+        (azure_dir / "run.log").write_text(
+            "[job-nfp-dcq2v] start Zeek + JA4 extraction\n[job-nfp-dcq2v] STIX 2.1 bundle written\n",
+            encoding="utf-8",
+        )
+
+        st, _, body = _http_request(f"{self.base}/api/cases/{case_id}")
+        self.assertEqual(st, 200)
+        detail = json.loads(body)
+
+        self.assertTrue(detail["azure_meta"]["has_run_log"])
+        self.assertIn("[job-nfp-dcq2v] start Zeek + JA4 extraction", detail["azure_meta"]["run_log"])
+
+        tv = detail["terminal_views"]
+        expected_nodes = ("collect", "protect", "extract", "detect", "agent", "quarantine", "report", "azure")
+        for node_id in expected_nodes:
+            self.assertIn(node_id, tv)
+            entry = tv[node_id]
+            self.assertTrue(entry["title"])
+            self.assertTrue(entry["azure_cmd"])
+            self.assertTrue(entry["local_cmd"])
+            self.assertIsInstance(entry["output_lines"], list)
+            self.assertGreaterEqual(len(entry["output_lines"]), 1)
+
+        joined_azure_out = "\n".join(tv["azure"]["output_lines"])
+        self.assertIn("job-nfp-dcq2v", joined_azure_out)
+
+    def test_v3_frontend_cardiology_popup_terminal_and_static_mode_contracts(self) -> None:
+        html = _http_request(f"{self.base}/")[2].decode("utf-8")
+        css = _http_request(f"{self.base}/static/styles.css")[2].decode("utf-8")
+        js = _http_request(f"{self.base}/static/app.js")[2].decode("utf-8")
+
+        # 1. Cardiology shell, Google Sans fonts, official logos, sparkline, dual-mode toggle
+        self.assertIn("folder-swoop", html)
+        self.assertIn('id="vitals-sparkline-svg"', html)
+        self.assertIn('data-inspector-mode="terminal"', html)
+        self.assertIn('data-inspector-mode="web"', html)
+        self.assertIn('id="azure-workbench-body"', html)
+        for logo in (
+            "its.png", "azure.svg", "wireshark.svg", "zeek.png", "ollama.svg", "qwen.svg",
+            "python.svg", "sqlite.svg", "docker.svg", "githubactions.svg", "mitre-attack.svg", "stix.svg",
+        ):
+            self.assertIn(f"static/logos/{logo}", html, f"Logo {logo} missing from index.html")
+
+        self.assertIn('font-family: "Google Sans"', css)
+        self.assertIn('font-family: "Google Sans Code"', css)
+        self.assertIn("fonts/GoogleSans-Regular.ttf", css)
+        self.assertIn("[hidden]", css)
+        self.assertIn(".inspector-body > *", css)
+        self.assertIn("flex-shrink: 0;", css)
+        self.assertIn(".brand-logo-wide", css)
+
+        # 2. Direct AI Pop-Up guarantee + Audit 5b planner-friendly prefill + DOM Node support in el() + terminal re-render
+        self.assertIn('data-open-popup="true"', html)
+        self.assertIn('"Buka Tanya Jawab AI"', js)
+        self.assertIn("openAiPopup(", js)
+        self.assertNotIn('switchView("ask");\n      openAiPopup', js)
+        self.assertIn("children instanceof Node", js)
+        self.assertIn("if (state.inspectorMode === \"terminal\") renderInspector();", js)
+        self.assertIn("urutan alert", js)
+
+        # 3. GitHub Pages static mode support (including sanitized snapshot download instead of 404 raw JSON links)
+        self.assertIn("NFP_STATIC_MODE", js)
+        self.assertIn("./data/cases.json", js)
+        self.assertIn("./data/status.json", js)
+        self.assertIn("./data/azure-workbench.json", js)
+        self.assertIn("Mode Pratinjau Statis", js)
+        self.assertIn("Unduh Snapshot Kasus (JSON Tersanitasi)", js)
+        rep_fn_idx = js.index("function renderInspectorReport(")
+        rep_fn_end = js.index("function renderInspectorAzure(", rep_fn_idx)
+        rep_fn_src = js[rep_fn_idx:rep_fn_end]
+        self.assertIn("if (isStaticMode())", rep_fn_src)
+        self.assertIn("./data/cases/${encodeURIComponent(detail.case_id)}.json", rep_fn_src)
+        self.assertIn('"custody.jsonl"', rep_fn_src)
+
+        # 4. Strict anti-slop & security hygiene across all 3 static assets
+        for fname, text in (("index.html", html), ("styles.css", css), ("app.js", js)):
+            self.assertNotIn("\u2014", text, f"Em-dash found in {fname}")
+            self.assertNotIn("\u2013", text, f"En-dash found in {fname}")
+            self.assertNotIn("innerHTML", text, f"innerHTML found in {fname}")
+            self.assertNotIn("<div onclick", text.lower(), f"div onclick found in {fname}")
+            for ch in text:
+                cp = ord(ch)
+                self.assertFalse(
+                    (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF),
+                    f"Emoji codepoint U+{cp:04X} found in {fname}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

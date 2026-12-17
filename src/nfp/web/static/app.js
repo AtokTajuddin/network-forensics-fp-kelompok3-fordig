@@ -1,11 +1,16 @@
-/* Network Forensics Studio (Kelompok 3)
- * Pure vanilla JS, zero external CDNs, DOM-safe text rendering against attacker PCAP strings.
+/* Network Forensics Studio V3 (Kelompok 3 ITS)
+ * Pure vanilla JS, zero external CDNs, 100% DOM-safe rendering via createElement/textContent.
+ * Supports both local live server (`python -m nfp web`) and GitHub Pages static mode (`window.NFP_STATIC_MODE`).
  */
 (function () {
   "use strict";
 
+  const STATIC_READONLY_MSG =
+    "Mode pratinjau statis (GitHub Pages) bersifat read-only. Jalankan python -m nfp web secara lokal untuk analisis PCAP baru, Ollama lokal, dan koneksi live Azure.";
+
   const state = {
     view: "pipeline",
+    inspectorMode: "web",
     status: null,
     cases: [],
     activeCaseId: null,
@@ -16,20 +21,21 @@
     zoom: 1,
     askHistory: [],
     azureData: null,
+    workbenchData: null,
     activeJobId: null,
     jobPollTimer: null,
     toastTimer: null,
   };
 
   const NODE_META = {
-    collect: { step: "Modul 1", title: "Collect (Akuisisi Bukti)" },
-    protect: { step: "Modul 2", title: "Protect (Chain of Custody RFC 3227)" },
-    extract: { step: "Modul 3", title: "Extract (Zeek, Host, HTTP, SQLite)" },
-    detect: { step: "Modul 4", title: "Detect (Deteksi Deterministik)" },
-    agent: { step: "Lapisan 5b", title: "Forensic Triage & Citation Verifier" },
-    quarantine: { step: "Audit Lapisan 5b", title: "Karantina Klaim Ditolak" },
-    report: { step: "Modul 5", title: "Report (HTML & PDF Luring)" },
-    azure: { step: "Cloud Vault", title: "Azure Blob & Bukti STIX" },
+    collect: { step: "Modul 1", title: "Collect (Akuisisi Bukti)", logo: "static/logos/wireshark.svg" },
+    protect: { step: "Modul 2", title: "Protect (Chain of Custody RFC 3227)", logo: "static/logos/python.svg" },
+    extract: { step: "Modul 3", title: "Extract (Zeek, Host, HTTP, SQLite)", logo: "static/logos/zeek.png" },
+    detect: { step: "Modul 4", title: "Detect (Deteksi Deterministik)", logo: "static/logos/mitre-attack.svg" },
+    agent: { step: "Lapisan 5b", title: "Forensic Triage & Citation Verifier", logo: "static/logos/ollama.svg" },
+    quarantine: { step: "Audit Lapisan 5b", title: "Karantina Klaim Ditolak", logo: "static/logos/qwen.svg" },
+    report: { step: "Modul 5", title: "Report (Laporan DFIR Luring)", logo: "static/logos/its.png" },
+    azure: { step: "Cloud Vault", title: "Azure Blob, job-nfp & wb-arya", logo: "static/logos/azure.svg" },
   };
 
   const STEP_LABELS = {
@@ -58,6 +64,10 @@
   let canvasResizeObserver = null;
   let edgeRafId = 0;
 
+  function isStaticMode() {
+    return window.NFP_STATIC_MODE === true;
+  }
+
   function $(id) {
     return document.getElementById(id);
   }
@@ -82,6 +92,8 @@
         if (child === null || child === undefined || child === false) continue;
         node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
       }
+    } else if (children instanceof Node) {
+      node.appendChild(children);
     } else if (typeof children === "string") {
       node.textContent = children;
     }
@@ -94,19 +106,140 @@
     }
   }
 
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
   function showToast(message) {
     const toast = $("toast");
     const live = $("live-status");
-    toast.textContent = message;
-    toast.hidden = false;
-    live.textContent = message;
+    if (toast) {
+      toast.textContent = message;
+      toast.hidden = false;
+    }
+    if (live) live.textContent = message;
     if (state.toastTimer) clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
-      toast.hidden = true;
-    }, 3400);
+      if (toast) toast.hidden = true;
+    }, 3600);
+  }
+
+  function artifactUrl(caseId, filename, fallbackUrl) {
+    if (isStaticMode()) {
+      return `./artifacts/${encodeURIComponent(caseId)}/${encodeURIComponent(filename)}`;
+    }
+    if (fallbackUrl) return fallbackUrl;
+    return `/api/cases/${encodeURIComponent(caseId)}/artifact/${encodeURIComponent(filename)}`;
+  }
+
+  /* ----------------------------------------------------------------------
+   * Static GitHub Pages Client-Side Deterministic Q&A Fallback
+   * ---------------------------------------------------------------------- */
+  function runStaticPreviewAsk(caseId, query) {
+    const detail = state.caseDetail;
+    const q = String(query || "").trim().toLowerCase();
+    const findings = [];
+    if (detail) {
+      const frameMatch = q.match(/frame\s*#?\s*(\d+)/i);
+      const wantedFrame = frameMatch ? parseInt(frameMatch[1], 10) : null;
+      const agentFindings = (detail.agent && detail.agent.handoff_verified && Array.isArray(detail.agent.findings))
+        ? detail.agent.findings
+        : [];
+
+      const wantsRejected = /(tolak|ditolak|karantina|gagal|reject|tidak terverifikasi)/i.test(q);
+      for (const f of agentFindings) {
+        if (f.verified !== true) {
+          if (wantsRejected) findings.push(f);
+          continue;
+        }
+        if (wantedFrame !== null && f.frame_number !== wantedFrame) continue;
+        if (
+          wantedFrame !== null
+          || /(kill|urutan|ringkas|host|serangan|filter|wireshark|tertinggi|semua|profil|indikator|target|domain)/i.test(q)
+        ) {
+          findings.push(f);
+        } else {
+          const hay = [f.claim, f.alert_id, f.zeek_uid, f.src, f.dst, f.domain, ...(f.attack || []), ...(f.citations || [])]
+            .join(" ")
+            .toLowerCase();
+          const tokens = q.split(/\s+/).filter((t) => t.length >= 3);
+          if (!tokens.length || tokens.some((tok) => hay.includes(tok))) {
+            findings.push(f);
+          }
+        }
+      }
+
+      if (!findings.length && detail.alerts && detail.alerts.length) {
+        for (const a of detail.alerts.slice(0, 4)) {
+          if (wantedFrame !== null && !(a.frame_number || []).includes(wantedFrame)) continue;
+          findings.push({
+            verified: true,
+            alert_id: a.alert_id,
+            tactic: a.label,
+            start_utc: a.start_utc,
+            attack: a.attack || [],
+            claim: `${a.start_utc} | ${a.label} (${a.severity.toUpperCase()}) dari ${a.src} ke ${a.dst}. ${(a.reasons || []).join(" ")}`,
+            citations: [a.alert_id, ...(a.zeek_uid || []), ...(a.frame_number || []).map((n) => "frame " + n)],
+            filter: a.wireshark_filter || "",
+          });
+        }
+      }
+    }
+    return {
+      case_id: caseId,
+      query,
+      mode: "static_preview",
+      requested_mode: "off",
+      status: "Mode Pratinjau Statis (GitHub Pages): jawaban deterministik dari artefak terverifikasi.",
+      tool_calls: 1,
+      truncated: false,
+      findings,
+      trace_sha256: detail && detail.agent ? detail.agent.trace_sha256 : null,
+      trace: detail && detail.agent ? (detail.agent.trace || []) : [],
+      inference: [],
+      session_dir: "static-preview",
+    };
   }
 
   async function apiJson(url, options) {
+    const method = (options && options.method ? options.method : "GET").toUpperCase();
+    if (isStaticMode()) {
+      if (method === "GET") {
+        let staticUrl = null;
+        if (url === "/api/status") staticUrl = "./data/status.json";
+        else if (url === "/api/cases") staticUrl = "./data/cases.json";
+        else if (url === "/api/azure/workbench") staticUrl = "./data/azure-workbench.json";
+        else if (url === "/api/azure/cases") staticUrl = "./data/azure-cases.json";
+        else if (url.startsWith("/api/cases/")) {
+          const cid = url.slice("/api/cases/".length);
+          staticUrl = `./data/cases/${cid}.json`;
+        }
+        if (staticUrl) {
+          const resp = await fetch(staticUrl);
+          if (!resp.ok) {
+            if (url === "/api/azure/cases") {
+              return { connected: false, storage_account: "stnfpkel3ev1212", cases: [], error: STATIC_READONLY_MSG };
+            }
+            if (url === "/api/azure/workbench") {
+              return { connected: false, storage_account: "stnfpkel3ev1212", job_executions: [], workbenches: [], workbench_logs: [], active_rules: [], error: STATIC_READONLY_MSG };
+            }
+            throw new Error("Berkas data pratinjau tidak ditemukan: " + staticUrl);
+          }
+          return await resp.json();
+        }
+      }
+      if (method === "POST" && /^\/api\/cases\/[^/]+\/ask$/.test(url)) {
+        const parsed = options && options.body ? JSON.parse(options.body) : {};
+        const cid = decodeURIComponent(url.split("/")[3] || state.activeCaseId || "");
+        return runStaticPreviewAsk(cid, parsed.query || "");
+      }
+      throw new Error(STATIC_READONLY_MSG);
+    }
+
     const resp = await fetch(url, options);
     const data = await resp.json().catch(() => ({ error: "Respons server bukan JSON yang valid." }));
     if (!resp.ok) {
@@ -156,16 +289,16 @@
 
   function statusTagClass(status) {
     const s = String(status || "").toUpperCase();
-    if (["LULUS", "PASS", "DONE", "SELESAI", "TERVERIFIKASI", "PDF & HTML", "STIX / TSR"].includes(s)) {
+    if (["LULUS", "PASS", "DONE", "SELESAI", "TERVERIFIKASI", "PDF & HTML", "STIX / TSR", "SUCCEEDED", "RUNNING"].includes(s)) {
       return "tag-pass";
     }
-    if (["GAGAL", "FAIL", "ERROR", "CRITICAL", "HIGH", "DITOLAK"].includes(s)) {
+    if (["GAGAL", "FAIL", "FAILED", "ERROR", "CRITICAL", "HIGH", "DITOLAK"].includes(s)) {
       return "tag-fail";
     }
-    if (["WARN", "WARNING", "MEDIUM", "PERLU CEK", "SEBAGIAN", "LURING", "BELUM TERCATAT"].includes(s)) {
+    if (["WARN", "WARNING", "MEDIUM", "PERLU CEK", "SEBAGIAN", "LURING", "BELUM TERCATAT", "STOPPED", "TERMINATED"].includes(s)) {
       return "tag-warn";
     }
-    if (["ALERT", "RUNNING", "BERJALAN", "INFO", "LOCAL"].includes(s)) {
+    if (["ALERT", "BERJALAN", "INFO", "LOCAL", "STATIC_PREVIEW"].includes(s)) {
       return "tag-info";
     }
     return "tag-neutral";
@@ -207,16 +340,16 @@
       const sec = $("view-" + v);
       if (sec) sec.hidden = v !== viewName;
     }
-    document.querySelectorAll(".rail-btn[data-view]").forEach((btn) => {
-      const active = btn.dataset.view === viewName;
-      btn.classList.toggle("is-active", active);
-      if (active) btn.setAttribute("aria-current", "page");
-      else btn.removeAttribute("aria-current");
-    });
     document.querySelectorAll(".view-pill[data-view]").forEach((btn) => {
       const active = btn.dataset.view === viewName;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", String(active));
+    });
+    document.querySelectorAll(".mob-nav-btn[data-view]").forEach((btn) => {
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle("is-active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
 
     if (viewName === "pipeline") {
@@ -225,23 +358,30 @@
       renderTimelineView();
     } else if (viewName === "ask") {
       renderAskContext();
+      renderAskResults();
     } else if (viewName === "azure") {
       renderLocalCasesTable();
       if (!state.azureData) loadAzureCases();
+      if (!state.workbenchData) loadAzureWorkbench();
     }
+  }
+
+  function setInspectorMode(mode) {
+    state.inspectorMode = mode === "terminal" ? "terminal" : "web";
+    document.querySelectorAll("[data-inspector-mode]").forEach((btn) => {
+      const active = btn.dataset.inspectorMode === state.inspectorMode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    if (state.inspectorMode === "terminal" && !state.workbenchData) {
+      loadAzureWorkbench();
+    }
+    renderInspector();
   }
 
   /* ----------------------------------------------------------------------
    * Dynamic 0.0px Port-Anchored SVG Edges + Auto-Fit + ResizeObserver
    * ---------------------------------------------------------------------- */
-  function svgEl(tag, attrs) {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attrs || {})) {
-      node.setAttribute(k, String(v));
-    }
-    return node;
-  }
-
   function getPortCenter(nodeId, portName, worldRect, scale) {
     const port = document.querySelector(`#node-${nodeId} [data-port="${portName}"]`);
     if (!port) return null;
@@ -321,7 +461,6 @@
         const c2x = p2.x - dx;
         d = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} C ${c1x.toFixed(2)} ${p1.y.toFixed(2)}, ${c2x.toFixed(2)} ${p2.y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
         if (edge.pill) {
-          // Exact cubic bezier midpoint B(0.5)
           const mx = 0.125 * p1.x + 0.375 * c1x + 0.375 * c2x + 0.125 * p2.x;
           const my = 0.5 * (p1.y + p2.y) + (edge.pill.dy || 0);
           pillsToDraw.push({ mx, my, ...edge.pill });
@@ -360,7 +499,7 @@
     if (!world) return;
     const pct = Math.round(state.zoom * 100);
     world.setAttribute("data-zoom", String(pct));
-    readout.textContent = pct + "%";
+    if (readout) readout.textContent = pct + "%";
     scheduleEdgeRecompute();
   }
 
@@ -395,6 +534,93 @@
   }
 
   /* ----------------------------------------------------------------------
+   * Cardiology Real-Data Inline SVG Sparkline (Blood-Pressure Motif)
+   * ---------------------------------------------------------------------- */
+  function renderVitalsSparkline(detail) {
+    const svg = $("vitals-sparkline-svg");
+    const pill = $("sparkline-peak-pill");
+    const caption = $("sparkline-caption");
+    if (!svg) return;
+    clearEl(svg);
+
+    const w = 220;
+    const h = 56;
+    const padX = 6;
+    const padY = 8;
+
+    const alerts = detail && Array.isArray(detail.alerts) ? detail.alerts : [];
+    const samples = detail && detail.extract && Array.isArray(detail.extract.sample_packets)
+      ? detail.extract.sample_packets
+      : [];
+
+    const sourceTs = (alerts.length ? alerts.map((a) => Date.parse(a.start_utc)) : samples.map((p) => Date.parse(p.ts_utc)))
+      .filter((t) => Number.isFinite(t));
+
+    const buckets = new Array(10).fill(0);
+    if (sourceTs.length === 1) {
+      buckets[4] = 1;
+    } else if (sourceTs.length > 1) {
+      const tMin = Math.min(...sourceTs);
+      const tMax = Math.max(...sourceTs);
+      const span = Math.max(1, tMax - tMin);
+      for (const t of sourceTs) {
+        const idx = Math.min(buckets.length - 1, Math.floor(((t - tMin) / span) * (buckets.length - 1)));
+        buckets[idx] += 1;
+      }
+    }
+
+    const maxVal = Math.max(1, ...buckets);
+    const pts = buckets.map((val, i) => {
+      const x = padX + (i / (buckets.length - 1)) * (w - padX * 2);
+      const y = h - padY - (val / maxVal) * (h - padY * 2 - 4);
+      return { x, y, val };
+    });
+
+    // Subtle baseline
+    svg.appendChild(svgEl("line", { x1: padX, y1: h - padY, x2: w - padX, y2: h - padY, stroke: "#CFD1C8", "stroke-width": 1.2 }));
+
+    if (pts.length >= 2) {
+      let lineD = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+      for (let i = 1; i < pts.length; i += 1) {
+        const prev = pts[i - 1];
+        const cur = pts[i];
+        const mx = (prev.x + cur.x) / 2;
+        lineD += ` C ${mx.toFixed(1)} ${prev.y.toFixed(1)}, ${mx.toFixed(1)} ${cur.y.toFixed(1)}, ${cur.x.toFixed(1)} ${cur.y.toFixed(1)}`;
+      }
+      const areaD = `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${(h - padY).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(h - padY).toFixed(1)} Z`;
+
+      svg.appendChild(svgEl("path", { d: areaD, fill: "rgba(225, 244, 57, 0.45)" }));
+      svg.appendChild(svgEl("path", { d: lineD, fill: "none", stroke: "#1E201F", "stroke-width": 2.2, "stroke-linecap": "round" }));
+
+      // Peak marker
+      let peak = pts[0];
+      for (const p of pts) {
+        if (p.val > peak.val) peak = p;
+      }
+      svg.appendChild(svgEl("rect", {
+        x: (peak.x - 4).toFixed(1),
+        y: (peak.y - 4).toFixed(1),
+        width: 8,
+        height: 8,
+        rx: 2,
+        fill: "#E1F439",
+        stroke: "#1E201F",
+        "stroke-width": 1.8,
+      }));
+    }
+
+    if (pill) {
+      const pktTotal = detail && detail.manifest ? detail.manifest.packets || 0 : 0;
+      pill.textContent = alerts.length ? `${alerts.length} alert | ${pktTotal} pkt` : `${pktTotal} paket`;
+    }
+    if (caption) {
+      caption.textContent = alerts.length
+        ? `Puncak ${Math.max(...buckets)} alert per segmen waktu UTC`
+        : (samples.length ? "0 alert, memplot distribusi sampel paket" : "Belum ada data kronologis");
+    }
+  }
+
+  /* ----------------------------------------------------------------------
    * Data Loading: Runtime Status + Cases List + Active Case Detail
    * ---------------------------------------------------------------------- */
   async function loadStatus() {
@@ -402,22 +628,25 @@
       const data = await apiJson("/api/status");
       state.status = data;
       const ollamaPill = $("pill-ollama");
+      const ollamaText = $("pill-ollama-text");
       const azurePill = $("pill-azure");
+      const azureText = $("pill-azure-text");
       const fabChip = $("ai-fab-mode");
 
       if (data.ollama && data.ollama.online) {
         const modelName = data.ollama.active_default || (data.ollama.models[0] || "aktif");
-        ollamaPill.textContent = "Ollama: " + modelName;
-        ollamaPill.classList.add("is-online");
+        if (ollamaText) ollamaText.textContent = "Ollama: " + modelName;
+        if (ollamaPill) ollamaPill.classList.add("is-online");
         if (fabChip) {
           fabChip.textContent = modelName;
           fabChip.classList.add("is-online");
         }
       } else {
-        ollamaPill.textContent = "AI: Aturan Luring";
-        ollamaPill.classList.remove("is-online");
+        const label = isStaticMode() ? "Mode Statis" : "Aturan Luring";
+        if (ollamaText) ollamaText.textContent = "AI: " + label;
+        if (ollamaPill) ollamaPill.classList.remove("is-online");
         if (fabChip) {
-          fabChip.textContent = "Aturan Luring";
+          fabChip.textContent = label;
           fabChip.classList.remove("is-online");
         }
       }
@@ -425,21 +654,26 @@
       const az = data.azure || {};
       const acct = az.storage_account || "stnfpkel3ev1212";
       if (az.connected) {
-        azurePill.textContent = `Azure: ${acct}`;
-        azurePill.classList.add("is-online");
-        azurePill.title = az.username ? `Terhubung sebagai ${az.username}` : `Terhubung ke ${acct}`;
+        const shortUser = az.username ? az.username.split("@")[0] : acct;
+        if (azureText) azureText.textContent = `Azure: ${shortUser}`;
+        if (azurePill) {
+          azurePill.classList.add("is-online");
+          azurePill.title = az.username ? `Terhubung: ${az.username} (${acct})` : `Terhubung ke ${acct}`;
+        }
       } else {
-        azurePill.textContent = "Azure: Hubungkan";
-        azurePill.classList.remove("is-online");
-        azurePill.title = "Klik untuk menghubungkan Azure Entra ID";
+        if (azureText) azureText.textContent = isStaticMode() ? "Azure: Pratinjau" : "Azure: Hubungkan";
+        if (azurePill) {
+          azurePill.classList.remove("is-online");
+          azurePill.title = "Klik untuk menghubungkan Azure Entra ID";
+        }
       }
 
-      $("azure-account-name").textContent = acct;
+      if ($("azure-account-name")) $("azure-account-name").textContent = acct;
       if (az.subscription_id && $("azure-sub-id")) {
         $("azure-sub-id").textContent = az.subscription_id;
       }
       const logoutBtn = $("btn-azure-logout");
-      if (logoutBtn) logoutBtn.hidden = !(az.connected || az.has_cached_login);
+      if (logoutBtn) logoutBtn.hidden = !(az.connected || az.has_cached_login) || isStaticMode();
       const authBanner = $("azure-auth-banner");
       if (authBanner) {
         if (az.connected) {
@@ -453,8 +687,8 @@
       }
       renderAskContext();
     } catch (err) {
-      $("pill-ollama").textContent = "Status: gagal";
-      $("pill-azure").textContent = "Azure: gagal";
+      if ($("pill-ollama-text")) $("pill-ollama-text").textContent = "Status: gagal";
+      if ($("pill-azure-text")) $("pill-azure-text").textContent = "Azure: gagal";
       showToast("Gagal memeriksa status layanan: " + err.message);
     }
   }
@@ -510,6 +744,7 @@
       $("canvas-world").hidden = false;
 
       renderSummaryStrip(detail);
+      renderVitalsSparkline(detail);
       renderCanvasNodes(detail);
       renderScrubber(detail);
       renderInspector();
@@ -528,13 +763,17 @@
     $("canvas-empty").hidden = false;
     $("canvas-world").hidden = true;
     $("sum-file").textContent = "Belum ada kasus";
+    $("sum-format").textContent = "Bukti PCAP";
+    $("sum-window").textContent = "Belum ada rentang waktu";
     $("sum-packets").textContent = "0 paket";
     $("sum-integrity").textContent = "-";
     $("sum-head").textContent = "-";
     $("sum-alerts").textContent = "0 alert";
+    $("sum-techniques").textContent = "0 teknik ATT&CK";
     $("sum-hosts").textContent = "0 host";
     $("sum-agent").textContent = "Belum jalan";
     $("sum-agent-mode").textContent = "Siapkan kasus untuk memulai";
+    renderVitalsSparkline(null);
     const body = $("inspector-body");
     clearEl(body);
     body.appendChild(
@@ -572,27 +811,32 @@
 
   function renderSummaryStrip(detail) {
     const m = detail.manifest || {};
+    $("sum-format").textContent = m.format ? `Bukti ${m.format.toUpperCase()}` : "Bukti PCAP";
     $("sum-file").textContent = m.file || detail.case_id;
-    $("sum-packets").textContent = `${m.packets || 0} paket${m.format ? " (" + m.format + ")" : ""}`;
+    $("sum-window").textContent = m.first_utc ? `${m.first_utc} .. ${m.last_utc || "-"}` : "Rentang UTC belum tercatat";
+    $("sum-packets").textContent = `${m.packets || 0} paket`;
 
     const integ = detail.integrity || {};
     $("sum-integrity").textContent = `${integ.status || "-"} (${integ.entries || 0} entri)`;
     $("sum-head").textContent = integ.head ? "head " + shortHash(integ.head) : "belum disegel";
 
+    const techniques = new Set((detail.alerts || []).flatMap((a) => a.attack || []));
     $("sum-alerts").textContent = `${detail.alerts.length} alert`;
-    $("sum-hosts").textContent = `${detail.extract.hosts.length} host, ${Object.values(detail.extract.zeek_counts || {}).reduce((a, b) => a + b, 0)} baris Zeek`;
+    $("sum-techniques").textContent = `${techniques.size} teknik ATT&CK`;
+    const zeekRows = Object.values(detail.extract.zeek_counts || {}).reduce((a, b) => a + b, 0);
+    $("sum-hosts").textContent = `${detail.extract.hosts.length} host, ${zeekRows} log Zeek`;
 
     const ag = detail.agent || {};
     if (ag.available) {
       if (ag.handoff_error) {
-        $("sum-agent").textContent = "Klaim ditahan (gagal handoff)";
+        $("sum-agent").textContent = "Klaim ditahan";
         $("sum-agent-mode").textContent = `Mode: ${ag.mode || "-"} (verifikasi handoff gagal)`;
       } else {
-        $("sum-agent").textContent = `${ag.verified_count} lulus, ${ag.rejected_count} ditolak`;
+        $("sum-agent").textContent = `${ag.verified_count} lulus, ${ag.rejected_count} tolak`;
         $("sum-agent-mode").textContent = `Mode: ${ag.mode || "-"} (handoff terverifikasi)`;
       }
     } else {
-      $("sum-agent").textContent = "Belum dijalankan";
+      $("sum-agent").textContent = "Belum jalan";
       $("sum-agent-mode").textContent = "Klik modul 5b untuk triase";
     }
   }
@@ -615,7 +859,6 @@
     for (const n of detail.nodes || []) {
       updateNodeCard(n.id, n.badge, n.metric, n.subtitle);
     }
-    // Update explicit Quarantine branch node (Ref 4)
     const rej = detail.agent ? detail.agent.rejected_count : 0;
     updateNodeCard(
       "quarantine",
@@ -657,7 +900,7 @@
   }
 
   /* ----------------------------------------------------------------------
-   * Persistent Bottom UTC Timeline Scrubber (Ref 1 Signature Motif)
+   * Cardiology Bottom Floating Timeline Scrubber
    * ---------------------------------------------------------------------- */
   function renderScrubber(detail) {
     const rangeEl = $("scrubber-range");
@@ -667,7 +910,7 @@
 
     if (!detail || !detail.alerts || detail.alerts.length === 0) {
       rangeEl.textContent = detail && detail.manifest.first_utc
-        ? `${detail.manifest.first_utc} s.d. ${detail.manifest.last_utc}`
+        ? `${detail.manifest.first_utc} .. ${detail.manifest.last_utc}`
         : "Tidak ada rentang waktu";
       trackEl.appendChild(el("span", { class: "muted-note" }, "Belum ada alert pada kasus ini."));
       activeEl.textContent = "Tidak ada penanda kejadian";
@@ -675,9 +918,9 @@
     }
 
     const alerts = detail.alerts;
-    rangeEl.textContent = `${alerts[0].start_utc} s.d. ${alerts[alerts.length - 1].end_utc}`;
+    rangeEl.textContent = `${alerts[0].start_utc} .. ${alerts[alerts.length - 1].end_utc}`;
 
-    for (const alert of alerts) {
+    alerts.forEach((alert, idx) => {
       const isSelected = alert.alert_id === state.selectedAlertId;
       const timeShort = (alert.start_utc || "").replace(/^.*T/, "").replace("Z", "");
       const pin = el(
@@ -694,17 +937,20 @@
             renderInspector();
           },
         },
-        `${alert.alert_id} (${timeShort || "UTC"})`
+        [
+          el("span", { class: "scrubber-pin-idx" }, String(idx + 1)),
+          el("span", null, `${alert.alert_id} (${timeShort || "UTC"})`),
+        ]
       );
       trackEl.appendChild(pin);
-    }
+    });
 
     const current = alerts.find((a) => a.alert_id === state.selectedAlertId) || alerts[0];
-    activeEl.textContent = `${current.alert_id}: ${current.label} (${current.src} ke ${current.dst})`;
+    activeEl.textContent = `${current.alert_id}: ${current.label} (${current.src} -> ${current.dst})`;
   }
 
   /* ----------------------------------------------------------------------
-   * Right Inspector Panel (Real Module Artifacts + Contextual Actions)
+   * Dual-Mode Right Inspector Panel (Mode Web | Mode Terminal Azure)
    * ---------------------------------------------------------------------- */
   function kvCard(title, rows, extraChildren) {
     const dl = el("dl", { class: "kv-list" });
@@ -720,9 +966,14 @@
   function renderInspector() {
     const detail = state.caseDetail;
     const nodeId = state.selectedNode;
-    const meta = NODE_META[nodeId] || { step: "Modul", title: nodeId };
+    const meta = NODE_META[nodeId] || { step: "Modul", title: nodeId, logo: "static/logos/python.svg" };
     $("inspector-step").textContent = meta.step;
     $("inspector-title").textContent = meta.title;
+    const logoImg = $("inspector-logo");
+    if (logoImg && meta.logo) {
+      logoImg.src = meta.logo;
+      logoImg.alt = meta.title;
+    }
 
     const badge = $("inspector-badge");
     const body = $("inspector-body");
@@ -742,6 +993,11 @@
     badge.textContent = badgeText;
     badge.className = "status-tag " + statusTagClass(badgeText);
 
+    if (state.inspectorMode === "terminal") {
+      renderInspectorTerminal(body, detail, nodeId);
+      return;
+    }
+
     if (nodeId === "collect") renderInspectorCollect(body, detail);
     else if (nodeId === "protect") renderInspectorProtect(body, detail);
     else if (nodeId === "extract") renderInspectorExtract(body, detail);
@@ -750,6 +1006,104 @@
     else if (nodeId === "quarantine") renderInspectorAgent(body, detail, true);
     else if (nodeId === "report") renderInspectorReport(body, detail);
     else if (nodeId === "azure") renderInspectorAzure(body, detail);
+  }
+
+  function renderInspectorTerminal(body, detail, nodeId) {
+    const views = detail.terminal_views || {};
+    const tv = views[nodeId] || {
+      title: NODE_META[nodeId] ? NODE_META[nodeId].title : nodeId,
+      shell_label: "wb-arya@rg-nfp-app | job-nfp",
+      azure_cmd: "wb status",
+      local_cmd: `python -m nfp verify --case cases/${detail.path}`,
+      output_lines: ["Tidak ada cuplikan terminal untuk modul ini."],
+    };
+
+    const copyAzBtn = el("button", { type: "button", class: "term-copy-btn" }, "Salin Perintah");
+    copyAzBtn.addEventListener("click", () => copyText(tv.azure_cmd, copyAzBtn));
+
+    const copyLocBtn = el("button", { type: "button", class: "term-copy-btn" }, "Salin Perintah");
+    copyLocBtn.addEventListener("click", () => copyText(tv.local_cmd, copyLocBtn));
+
+    const termWin = el("div", { class: "terminal-window" }, [
+      el("div", { class: "terminal-header" }, [
+        el("span", { class: "terminal-ident" }, [
+          el("img", { src: "static/logos/azure.svg", alt: "Azure Workbench", width: "15", height: "15" }),
+          el("span", null, tv.shell_label || "wb-arya@rg-nfp-app | job-nfp"),
+        ]),
+        el("span", { class: "status-tag tag-info" }, "TERMINAL NYATA"),
+      ]),
+      el("div", { class: "terminal-body" }, [
+        el("div", { class: "term-cmd-box" }, [
+          el("div", { class: "term-cmd-head" }, [
+            el("span", null, "Perintah Azure Workbench (wb / az)"),
+            copyAzBtn,
+          ]),
+          el("pre", { class: "term-cmd-line" }, "$ " + tv.azure_cmd),
+        ]),
+        el("div", { class: "term-cmd-box" }, [
+          el("div", { class: "term-cmd-head" }, [
+            el("span", null, "Perintah CLI Lokal (python -m nfp)"),
+            copyLocBtn,
+          ]),
+          el("pre", { class: "term-cmd-line" }, "$ " + tv.local_cmd),
+        ]),
+        el("pre", { class: "term-output" }, (tv.output_lines || []).join("\n")),
+      ]),
+    ]);
+    body.appendChild(termWin);
+
+    // Compact Live Azure Compute Status Card right below terminal output
+    const wb = state.workbenchData;
+    const computeCard = el("div", { class: "inspector-card" });
+    const refreshBtn = el("button", { type: "button", class: "btn-small" }, "Segarkan Azure");
+    refreshBtn.addEventListener("click", async () => {
+      await loadAzureWorkbench();
+      if (state.inspectorMode === "terminal") renderInspector();
+    });
+    const openAzBtn = el("button", { type: "button", class: "btn-small" }, "Buka Panel Workbench");
+    openAzBtn.addEventListener("click", () => switchView("azure"));
+
+    computeCard.appendChild(
+      el("div", { class: "node-head" }, [
+        el("h4", null, "Live Azure Compute (rg-nfp-app)"),
+        el("span", { class: "status-tag " + (wb && wb.connected ? "tag-pass" : "tag-warn") }, wb && wb.connected ? "TERHUBUNG" : "LURING"),
+      ])
+    );
+
+    if (!wb) {
+      computeCard.appendChild(el("p", { class: "muted-note" }, "Memeriksa status job-nfp dan wb-arya..."));
+    } else if (!wb.connected) {
+      computeCard.appendChild(el("p", { class: "muted-note" }, wb.error || "Belum masuk Azure Entra ID. Buka tab Azure & Kasus untuk 1-klik Hubungkan Azure."));
+    } else {
+      const latestJob = (wb.job_executions || [])[0];
+      const wbArya = (wb.workbenches || []).find((w) => String(w.name || "").includes("arya")) || (wb.workbenches || [])[0];
+      const wbState = wbArya ? (wbArya.group_state || wbArya.container_state || wbArya.state || wbArya.status || "-") : "-";
+      const ruleInfo = summarizeActiveRules(wb);
+      const logInfo = extractWbLogInfo(wb);
+      const rows = [
+        ["Eksekusi job-nfp", latestJob ? `${latestJob.name} (${latestJob.status})` : "Belum ada eksekusi"],
+        ["Workbench ACI", wbArya ? `${wbArya.name} (${wbState})` : `${(wb.workbenches || []).length} kontainer`],
+        ["Aturan aktif", ruleInfo.shortLabel],
+      ];
+      const dl = el("dl", { class: "kv-list" });
+      for (const [k, v] of rows) {
+        dl.appendChild(el("dt", null, k));
+        dl.appendChild(el("dd", { class: "mono" }, v));
+      }
+      computeCard.appendChild(dl);
+      if (logInfo.lines.length) {
+        computeCard.appendChild(
+          el("details", { class: "trace-details" }, [
+            el("summary", null, `Lihat log kontainer ${logInfo.containerGroup} (${logInfo.lines.length} baris)`),
+            el("pre", { class: "code-block" }, logInfo.lines.slice(-20).join("\n")),
+          ])
+        );
+      } else if (logInfo.error) {
+        computeCard.appendChild(el("p", { class: "muted-note" }, `Log ${logInfo.containerGroup}: ${logInfo.error}`));
+      }
+    }
+    computeCard.appendChild(el("div", { class: "action-row" }, [refreshBtn, openAzBtn]));
+    body.appendChild(computeCard);
   }
 
   function renderInspectorCollect(body, detail) {
@@ -840,9 +1194,33 @@
 
   function renderInspectorExtract(body, detail) {
     const ext = detail.extract || {};
-    const zeekRows = Object.entries(ext.zeek_counts || {}).map(([name, count]) => [name + ".log", count + " baris", true]);
-    if (!zeekRows.length) zeekRows.push(["Log Zeek", "Belum ada berkas log"]);
-    body.appendChild(kvCard("Ringkasan Ekstraksi Zeek", [["Mesin", ext.engine || "-"], ...zeekRows]));
+    const zeekEntries = Object.entries(ext.zeek_counts || {});
+    const zeekCard = el("div", { class: "inspector-card" }, [
+      el("div", { class: "node-head" }, [
+        el("h4", null, "Distribusi Log Zeek"),
+        el("span", { class: "status-tag tag-neutral mono" }, ext.engine || "-"),
+      ]),
+    ]);
+    if (!zeekEntries.length) {
+      zeekCard.appendChild(el("p", { class: "muted-note" }, "Belum ada berkas log Zeek."));
+    } else {
+      const maxCnt = Math.max(1, ...zeekEntries.map(([, c]) => Number(c) || 0));
+      const bars = el("div", { class: "mini-bars" });
+      for (const [name, count] of zeekEntries) {
+        const pct = Math.max(4, Math.round(((Number(count) || 0) / maxCnt) * 100));
+        const fill = el("div", { class: "mini-bar-fill" });
+        fill.style.width = pct + "%";
+        bars.appendChild(
+          el("div", { class: "mini-bar-row" }, [
+            el("span", { class: "mono" }, name + ".log"),
+            el("div", { class: "mini-bar-track" }, [fill]),
+            el("strong", { class: "mono" }, String(count)),
+          ])
+        );
+      }
+      zeekCard.appendChild(bars);
+    }
+    body.appendChild(zeekCard);
 
     const hostCard = el("div", { class: "inspector-card" }, [el("h4", null, `Profil Host (${ext.hosts.length})`)]);
     if (!ext.hosts.length) {
@@ -894,6 +1272,31 @@
       return;
     }
 
+    // Cardiology pill forensic tokens (inspired by Aspirin x2 / bisoprolol x3)
+    const tokenCard = el("div", { class: "inspector-card" }, [el("h4", null, `Token Alert Cepat (${alerts.length})`)]);
+    const tokenRow = el("div", { class: "token-pill-list" });
+    for (const a of alerts.slice(0, 12)) {
+      const pillBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "forensic-token-pill",
+          onClick: () => {
+            state.selectedAlertId = a.alert_id;
+            renderScrubber(detail);
+            renderInspector();
+          },
+        },
+        [
+          el("span", { class: "token-pill-badge" }, a.alert_id),
+          el("span", null, a.type),
+        ]
+      );
+      tokenRow.appendChild(pillBtn);
+    }
+    tokenCard.appendChild(tokenRow);
+    body.appendChild(tokenCard);
+
     for (const alert of alerts) {
       const isFocused = alert.alert_id === state.selectedAlertId;
       const card = el("div", { class: "inspector-card" + (isFocused ? " is-focused-alert" : "") });
@@ -922,6 +1325,15 @@
           ])
         );
       }
+      const askAlertBtn = el("button", { type: "button", class: "btn-small" }, "Tanya AI tentang Alert Ini");
+      askAlertBtn.addEventListener("click", () => {
+        const firstFrame = alert.frame_number && alert.frame_number[0];
+        const prefill = firstFrame
+          ? `Jelaskan bukti pada alert ${alert.alert_id} (frame ${firstFrame}) dan kaitannya dengan host ${alert.src}.`
+          : `Jelaskan bukti pada alert ${alert.alert_id} (${alert.type}) dari ${alert.src} ke ${alert.dst}.`;
+        openAiPopup(prefill);
+      });
+      card.appendChild(el("div", { class: "action-row" }, [askAlertBtn]));
       body.appendChild(card);
     }
   }
@@ -1027,8 +1439,18 @@
     const triageBtn = el("button", { type: "button", class: "btn-primary" }, "Jalankan Triase Ulang");
     triageBtn.addEventListener("click", () => runLiveTriage(triageBtn));
 
-    const askBtn = el("button", { type: "button", class: "btn-outline" }, "Buka Tanya Jawab AI");
-    askBtn.addEventListener("click", () => switchView("ask"));
+    // ALWAYS open floating pop-up directly without switching tabs!
+    const askBtn = el("button", { type: "button", class: "btn-outline", "data-open-popup": "true" }, "Buka Tanya Jawab AI");
+    askBtn.addEventListener("click", () => {
+      const firstRej = (ag.findings || []).find((f) => f && f.verified !== true);
+      const firstRejId = firstRej && firstRej.alert_id ? String(firstRej.alert_id) : "";
+      const prefill = quarantineOnly
+        ? (firstRejId
+            ? `Mengapa alert ${firstRejId} ditolak Citation Verifier dan bagaimana urutan alert pada kasus ini?`
+            : "Ringkas urutan alert dan alasan klaim ditolak pada kasus ini.")
+        : "";
+      openAiPopup(prefill);
+    });
 
     if (!ag.available) {
       body.appendChild(
@@ -1121,16 +1543,30 @@
   function renderInspectorReport(body, detail) {
     const rep = detail.report || {};
     const actions = [];
-    if (rep.pdf_url) {
-      actions.push(el("a", { href: rep.pdf_url, target: "_blank", rel: "noopener", class: "btn-primary" }, "Buka report.pdf"));
+    if (rep.has_pdf) {
+      actions.push(
+        el("a", {
+          href: artifactUrl(detail.case_id, "report.pdf", rep.pdf_url),
+          target: "_blank",
+          rel: "noopener",
+          class: "btn-primary",
+        }, "Buka report.pdf")
+      );
     }
-    if (rep.html_url) {
-      actions.push(el("a", { href: rep.html_url, target: "_blank", rel: "noopener", class: "btn-outline" }, "Buka timeline.html"));
+    if (rep.has_html) {
+      actions.push(
+        el("a", {
+          href: artifactUrl(detail.case_id, "timeline.html", rep.html_url),
+          target: "_blank",
+          rel: "noopener",
+          class: "btn-outline",
+        }, "Buka timeline.html")
+      );
     }
 
     body.appendChild(
       kvCard(
-        "Laporan Investigasi Luring",
+        "Laporan Investigasi DFIR Luring",
         [
           ["timeline.html", rep.has_html ? "Tersedia" : "Belum dibuat"],
           ["report.pdf", rep.has_pdf ? "Tersedia" : "Belum dibuat"],
@@ -1141,29 +1577,62 @@
       )
     );
 
-    const encId = encodeURIComponent(detail.case_id);
-    const jsonCard = el("div", { class: "inspector-card" }, [el("h4", null, "Unduh Artefak JSON / Custody")]);
+    const jsonCard = el("div", { class: "inspector-card" }, [
+      el("h4", null, isStaticMode() ? "Unduh Snapshot Kasus (Mode Statis)" : "Unduh Artefak JSON / Custody"),
+    ]);
     const links = el("div", { class: "action-row" });
-    for (const file of ["manifest.json", "alerts.json", "agent_findings.json", "custody.jsonl", "hosts.json"]) {
+    if (isStaticMode()) {
       links.appendChild(
-        el("a", { href: `/api/cases/${encId}/artifact/${file}`, target: "_blank", rel: "noopener", class: "btn-small" }, file)
+        el("a", {
+          href: `./data/cases/${encodeURIComponent(detail.case_id)}.json`,
+          target: "_blank",
+          rel: "noopener",
+          class: "btn-small",
+        }, "Unduh Snapshot Kasus (JSON Tersanitasi)")
       );
+      jsonCard.appendChild(links);
+      jsonCard.appendChild(
+        el("p", { class: "muted-note" }, [
+          "Berkas artefak mentah (",
+          el("code", null, "custody.jsonl"),
+          ", ",
+          el("code", null, "manifest.json"),
+          ", ",
+          el("code", null, "alerts.json"),
+          ") tersedia saat menjalankan server lokal ",
+          el("code", null, "python -m nfp web"),
+          ".",
+        ])
+      );
+    } else {
+      for (const file of ["manifest.json", "alerts.json", "agent_findings.json", "custody.jsonl", "hosts.json"]) {
+        links.appendChild(
+          el("a", {
+            href: artifactUrl(detail.case_id, file, null),
+            target: "_blank",
+            rel: "noopener",
+            class: "btn-small",
+          }, file)
+        );
+      }
+      jsonCard.appendChild(links);
     }
-    jsonCard.appendChild(links);
     body.appendChild(jsonCard);
   }
 
   function renderInspectorAzure(body, detail) {
     const az = detail.azure_meta;
-    const openBtn = el("button", { type: "button", class: "btn-primary" }, "Buka Katalog Azure");
+    const openBtn = el("button", { type: "button", class: "btn-primary" }, "Buka Katalog & Workbench Azure");
     openBtn.addEventListener("click", () => switchView("azure"));
+    const termBtn = el("button", { type: "button", class: "btn-outline" }, "Lihat di Mode Terminal Azure");
+    termBtn.addEventListener("click", () => setInspectorMode("terminal"));
 
     if (!az) {
       body.appendChild(
         el("div", { class: "inspector-card" }, [
           el("h4", null, "Kasus Lokal"),
-          el("p", { class: "muted-note" }, "Kasus ini belum memiliki bundel STIX 2.1 atau stempel waktu RFC 3161 (.tsr) dari Azure Worker. Buka tab Azure & Kasus untuk memeriksa storage account stnfpkel3ev1212."),
-          el("div", { class: "action-row" }, [openBtn]),
+          el("p", { class: "muted-note" }, "Kasus ini belum memiliki bundel STIX 2.1 atau stempel waktu RFC 3161 (.tsr) dari worker job-nfp. Buka tab Azure & Kasus atau alihkan ke Mode Terminal Azure untuk melihat status rg-nfp-app."),
+          el("div", { class: "action-row" }, [openBtn, termBtn]),
         ])
       );
       return;
@@ -1172,9 +1641,10 @@
     const rows = [
       ["STIX 2.1", az.has_stix ? az.stix_files.join(", ") : "Tidak ada"],
       ["Timestamp RFC 3161 (.tsr)", az.has_tsr ? az.tsr_files.join(", ") : "Tidak ada"],
+      ["Log worker job-nfp", az.has_run_log ? `${(az.run_log || []).length} baris` : "Tidak ada"],
       ["Objek STIX", az.stix_summary ? az.stix_summary.object_count : 0],
     ];
-    body.appendChild(kvCard("Metadata Azure Vault", rows, [el("div", { class: "action-row" }, [openBtn])]));
+    body.appendChild(kvCard("Metadata Azure Vault", rows, [el("div", { class: "action-row" }, [openBtn, termBtn])]));
   }
 
   /* ----------------------------------------------------------------------
@@ -1182,6 +1652,10 @@
    * ---------------------------------------------------------------------- */
   async function runLiveVerify(triggerBtn) {
     if (!state.activeCaseId) return;
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const prev = triggerBtn ? triggerBtn.textContent : "";
     if (triggerBtn) {
       triggerBtn.disabled = true;
@@ -1209,6 +1683,10 @@
 
   async function runLiveTriage(triggerBtn) {
     if (!state.activeCaseId) return;
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const mode = $("quick-ai-mode").value || "local";
     const prev = triggerBtn.textContent;
     triggerBtn.disabled = true;
@@ -1249,14 +1727,27 @@
       return;
     }
 
-    if (detail.report.pdf_url) {
-      linksBox.appendChild(el("a", { href: detail.report.pdf_url, target: "_blank", rel: "noopener", class: "btn-primary" }, "Buka report.pdf"));
+    if (detail.report.has_pdf) {
+      linksBox.appendChild(
+        el("a", {
+          href: artifactUrl(detail.case_id, "report.pdf", detail.report.pdf_url),
+          target: "_blank",
+          rel: "noopener",
+          class: "btn-primary",
+        }, "Buka report.pdf")
+      );
     }
-    if (detail.report.html_url) {
-      linksBox.appendChild(el("a", { href: detail.report.html_url, target: "_blank", rel: "noopener", class: "btn-outline" }, "Buka timeline.html"));
+    if (detail.report.has_html) {
+      linksBox.appendChild(
+        el("a", {
+          href: artifactUrl(detail.case_id, "timeline.html", detail.report.html_url),
+          target: "_blank",
+          rel: "noopener",
+          class: "btn-outline",
+        }, "Buka timeline.html")
+      );
     }
 
-    // Populate filter dropdowns while preserving current selection
     const curType = typeSelect.value;
     const curHost = hostSelect.value;
     clearEl(typeSelect);
@@ -1296,7 +1787,6 @@
       return true;
     });
 
-    // Swimlanes
     const swim = $("tl-swimlanes");
     clearEl(swim);
     if (!filtered.length) {
@@ -1335,7 +1825,6 @@
       }
     }
 
-    // Detailed Table
     const tbody = $("tl-tbody");
     clearEl(tbody);
     if (!filtered.length) {
@@ -1387,9 +1876,9 @@
   }
 
   /* ----------------------------------------------------------------------
-   * VIEW 3 + FLOATING POP-UP: Live Forensic Q&A (`nfp ask`)
+   * FLOATING POP-UP AI ASSISTANT + FULL ARCHIVE VIEW
    * ---------------------------------------------------------------------- */
-  function openAiPopup() {
+  function openAiPopup(prefillQuery) {
     const popup = $("ai-popup");
     const fab = $("btn-ai-fab");
     if (!popup) return;
@@ -1398,7 +1887,12 @@
     renderAskContext();
     renderAskResults();
     const input = $("popup-ask-input");
-    if (input) input.focus();
+    if (input) {
+      if (typeof prefillQuery === "string" && prefillQuery.trim()) {
+        input.value = prefillQuery.trim();
+      }
+      input.focus();
+    }
   }
 
   function closeAiPopup() {
@@ -1424,18 +1918,22 @@
     const popupHead = $("popup-ask-head");
 
     const ollamaOnline = Boolean(state.status && state.status.ollama && state.status.ollama.online);
-    const modelName = ollamaOnline
-      ? (state.status.ollama.active_default || state.status.ollama.models.join(", "))
-      : "Aturan Luring";
+    const modelName = isStaticMode()
+      ? "Mode Pratinjau Statis"
+      : ollamaOnline
+        ? (state.status.ollama.active_default || state.status.ollama.models.join(", "))
+        : "Aturan Luring";
 
     if (banner) {
-      banner.textContent = ollamaOnline
-        ? `Ollama lokal aktif (${modelName}). Setiap jawaban melewati Citation Verifier dan sesi ditulis di luar kasus.`
-        : "Ollama lokal tidak aktif. Pertanyaan otomatis dijalankan pada mode deterministik Aturan Luring (off) tanpa kehilangan sitasi.";
+      banner.textContent = isStaticMode()
+        ? "Mode Pratinjau Statis (GitHub Pages): menjawab secara deterministik dari artefak terverifikasi."
+        : ollamaOnline
+          ? `Ollama lokal aktif (${modelName}). Setiap jawaban melewati Citation Verifier dan sesi ditulis di luar kasus.`
+          : "Ollama lokal tidak aktif. Pertanyaan otomatis dijalankan pada mode deterministik Aturan Luring (off) tanpa kehilangan sitasi.";
     }
 
     if (state.caseDetail) {
-      const closed = Boolean(state.caseDetail.integrity && state.caseDetail.integrity.closed);
+      const closed = Boolean(state.caseDetail.integrity && state.caseDetail.integrity.closed) && !isStaticMode();
       if (indicator) indicator.textContent = `Kasus aktif: ${state.caseDetail.case_id}`;
       if (popupCtx) popupCtx.textContent = `Kasus: ${state.caseDetail.case_id} | ${modelName}`;
       if (headCheck) {
@@ -1467,7 +1965,7 @@
     }
     const trimmed = String(query || "").trim();
     if (!trimmed) return;
-    const head = useHead && state.caseDetail && state.caseDetail.integrity && state.caseDetail.integrity.closed
+    const head = useHead && !isStaticMode() && state.caseDetail && state.caseDetail.integrity && state.caseDetail.integrity.closed
       ? state.caseDetail.integrity.head
       : null;
 
@@ -1528,10 +2026,13 @@
     const inf = (item.inference && item.inference[0]) || null;
 
     const card = el("article", { class: "card-block ask-answer-card" });
+    const modeLabel = item.mode === "static_preview"
+      ? "Mode Pratinjau Statis (GitHub Pages)"
+      : `Mode: ${item.mode}`;
     card.appendChild(
       el("div", { class: "card-head-row" }, [
         el("h3", { class: "block-title" }, item.query),
-        el("span", { class: "status-tag " + (item.mode === "local" ? "tag-info" : "tag-warn") }, `Mode: ${item.mode}`),
+        el("span", { class: "status-tag " + (item.mode === "local" || item.mode === "static_preview" ? "tag-info" : "tag-warn") }, modeLabel),
       ])
     );
 
@@ -1584,14 +2085,13 @@
   }
 
   /* ----------------------------------------------------------------------
-   * VIEW 4: Local Cases Table & Live Azure Blob Vault
+   * VIEW 4: Local Cases Table, Live Azure Workbench (rg-nfp-app) & Blob Vault
    * ---------------------------------------------------------------------- */
   function renderLocalCasesTable() {
     const tbody = $("local-cases-tbody");
     $("local-cases-count").textContent = `${state.cases.length} kasus ditemukan`;
     clearEl(tbody);
 
-    // Sync WORM upload case selector with real local cases
     const wormSelect = $("worm-source-case");
     if (wormSelect) {
       const prevVal = wormSelect.value;
@@ -1621,12 +2121,11 @@
       });
 
       const reportLinks = el("div", { class: "action-row" });
-      const encId = encodeURIComponent(c.case_id);
       if (c.has_pdf) {
-        reportLinks.appendChild(el("a", { href: `/api/cases/${encId}/artifact/report.pdf`, target: "_blank", rel: "noopener", class: "btn-small" }, "PDF"));
+        reportLinks.appendChild(el("a", { href: artifactUrl(c.case_id, "report.pdf", null), target: "_blank", rel: "noopener", class: "btn-small" }, "PDF"));
       }
       if (c.has_html) {
-        reportLinks.appendChild(el("a", { href: `/api/cases/${encId}/artifact/timeline.html`, target: "_blank", rel: "noopener", class: "btn-small" }, "HTML"));
+        reportLinks.appendChild(el("a", { href: artifactUrl(c.case_id, "timeline.html", null), target: "_blank", rel: "noopener", class: "btn-small" }, "HTML"));
       }
       if (!c.has_pdf && !c.has_html) {
         reportLinks.appendChild(el("span", { class: "muted-note" }, "-"));
@@ -1646,6 +2145,179 @@
     }
   }
 
+  function extractWbLogInfo(data) {
+    const raw = data && data.workbench_logs;
+    if (Array.isArray(raw)) {
+      return { containerGroup: "wb-arya", container: "workbench", lines: raw, error: null };
+    }
+    if (raw && typeof raw === "object") {
+      return {
+        containerGroup: raw.container_group || "wb-arya",
+        container: raw.container || "workbench",
+        lines: Array.isArray(raw.lines) ? raw.lines : [],
+        error: raw.error || null,
+      };
+    }
+    return { containerGroup: "wb-arya", container: "workbench", lines: [], error: null };
+  }
+
+  function summarizeActiveRules(data) {
+    const raw = data && data.active_rules;
+    if (Array.isArray(raw)) {
+      const names = raw.map((r) => (typeof r === "string" ? r : (r.name || JSON.stringify(r))));
+      return {
+        shortLabel: `${raw.length} berkas di cases/_config/`,
+        detailText: names.join(", "),
+        ja4Entries: [],
+      };
+    }
+    if (raw && typeof raw === "object") {
+      const parts = [];
+      if (raw.detectors_loaded) {
+        const detKeys = raw.detectors && typeof raw.detectors === "object" ? Object.keys(raw.detectors).length : 0;
+        parts.push(detKeys ? `detectors.json (${detKeys} kunci)` : "detectors.json");
+      }
+      if (raw.ja4_loaded) {
+        parts.push(`ja4_watchlist.json (${raw.ja4_count || 0} entri)`);
+      }
+      return {
+        shortLabel: parts.length ? parts.join(" | ") : "Belum dimuat dari cases/_config/",
+        detailText: parts.join(", "),
+        ja4Entries: Array.isArray(raw.ja4_entries) ? raw.ja4_entries : [],
+      };
+    }
+    return { shortLabel: "Belum dimuat", detailText: "", ja4Entries: [] };
+  }
+
+  async function loadAzureWorkbench() {
+    const body = $("azure-workbench-body");
+    if (body) {
+      clearEl(body);
+      body.appendChild(el("p", { class: "muted-note" }, "Memuat telemetri live rg-nfp-app (job-nfp & wb-*)..."));
+    }
+    try {
+      const data = await apiJson("/api/azure/workbench");
+      state.workbenchData = data;
+      renderAzureWorkbenchPanel(data);
+      if (state.inspectorMode === "terminal") renderInspector();
+    } catch (err) {
+      state.workbenchData = {
+        connected: false,
+        error: err.message,
+        job_executions: [],
+        workbenches: [],
+        workbench_logs: { container_group: "wb-arya", container: "workbench", lines: [], line_count: 0, error: err.message },
+        active_rules: { detectors_loaded: false, ja4_loaded: false, ja4_count: 0, ja4_entries: [] },
+      };
+      renderAzureWorkbenchPanel(state.workbenchData);
+      if (state.inspectorMode === "terminal") renderInspector();
+    }
+  }
+
+  function renderAzureWorkbenchPanel(data) {
+    const body = $("azure-workbench-body");
+    if (!body) return;
+    clearEl(body);
+
+    if (!data || !data.connected) {
+      body.appendChild(
+        el("div", { class: "azure-offline-box" }, [
+          el("strong", null, "Telemetri Azure Compute (rg-nfp-app) belum terhubung"),
+          el("p", { class: "muted-note" }, (data && data.error) || "Masuk melalui tombol Hubungkan Azure (@student.its.ac.id) untuk melihat eksekusi job-nfp dan status wb-arya."),
+        ])
+      );
+      return;
+    }
+
+    // 4 Team ACI Workbenches
+    const wbs = data.workbenches || [];
+    if (wbs.length) {
+      const grid = el("div", { class: "workbench-grid" });
+      for (const wb of wbs) {
+        const st = wb.group_state || wb.container_state || wb.state || wb.status || "Unknown";
+        const spec = wb.cpu && wb.memory_gb ? `${wb.location || "indonesiacentral"} | ${wb.cpu} vCPU, ${wb.memory_gb} GB` : (wb.location || "indonesiacentral");
+        const tsInfo = wb.finish_time || wb.start_time || wb.last_event || "";
+        grid.appendChild(
+          el("div", { class: "wb-card" }, [
+            el("div", { class: "node-head" }, [
+              el("strong", { class: "mono" }, wb.name || "wb"),
+              el("span", { class: "status-tag " + statusTagClass(st) }, st),
+            ]),
+            el("span", { class: "muted-note" }, spec),
+            tsInfo ? el("span", { class: "muted-note mono" }, tsInfo) : null,
+          ])
+        );
+      }
+      body.appendChild(grid);
+    }
+
+    // job-nfp Executions Table
+    const execs = data.job_executions || [];
+    if (execs.length) {
+      const table = el("table", { class: "data-table" });
+      table.appendChild(
+        el("thead", null, [
+          el("tr", null, [
+            el("th", null, "Eksekusi job-nfp"),
+            el("th", null, "Status"),
+            el("th", null, "Mulai UTC"),
+            el("th", null, "Selesai UTC"),
+          ]),
+        ])
+      );
+      const tbody = el("tbody");
+      for (const ex of execs.slice(0, 8)) {
+        tbody.appendChild(
+          el("tr", null, [
+            el("td", { class: "mono" }, ex.name || "-"),
+            el("td", null, [el("span", { class: "status-tag " + statusTagClass(ex.status) }, ex.status || "-")]),
+            el("td", { class: "mono" }, ex.start_time || "-"),
+            el("td", { class: "mono" }, ex.end_time || "-"),
+          ])
+        );
+      }
+      table.appendChild(tbody);
+      body.appendChild(el("div", { class: "table-scroll" }, [table]));
+    } else {
+      body.appendChild(el("p", { class: "muted-note" }, "Belum ada riwayat eksekusi job-nfp terbaru."));
+    }
+
+    // Active _config/ Rules
+    const ruleInfo = summarizeActiveRules(data);
+    if (ruleInfo.detailText) {
+      body.appendChild(el("p", { class: "muted-note" }, [el("strong", null, "Aturan aktif cases/_config/: "), el("code", null, ruleInfo.detailText)]));
+    }
+    if (ruleInfo.ja4Entries.length) {
+      const chips = el("div", { class: "citation-list" });
+      for (const entry of ruleInfo.ja4Entries.slice(0, 8)) {
+        const label = entry.label ? `${entry.label} (${entry.ja4})` : entry.ja4;
+        chips.appendChild(el("span", { class: "citation-chip" }, label));
+      }
+      body.appendChild(chips);
+    }
+
+    // wb-arya Container Log Tail
+    const logInfo = extractWbLogInfo(data);
+    if (logInfo.lines.length) {
+      body.appendChild(
+        el("div", { class: "terminal-window" }, [
+          el("div", { class: "terminal-header" }, [
+            el("span", { class: "terminal-ident" }, [
+              el("img", { src: "static/logos/azure.svg", alt: "Azure ACI", width: "15", height: "15" }),
+              el("span", null, `${logInfo.containerGroup}@rg-nfp-app | ${logInfo.lines.length} baris log kontainer`),
+            ]),
+            el("span", { class: "status-tag tag-pass" }, "LIVE LOG"),
+          ]),
+          el("div", { class: "terminal-body" }, [
+            el("pre", { class: "term-output" }, logInfo.lines.join("\n")),
+          ]),
+        ])
+      );
+    } else if (logInfo.error) {
+      body.appendChild(el("p", { class: "muted-note" }, `Log ${logInfo.containerGroup}: ${logInfo.error}`));
+    }
+  }
+
   async function loadAzureCases() {
     const body = $("azure-panel-body");
     clearEl(body);
@@ -1662,15 +2334,15 @@
           el("strong", null, "Azure Blob belum terhubung (mode jujur, tanpa data tiruan)"),
           el("p", { class: "muted-note" }, data.error || "Kredensial Entra ID tidak terdeteksi pada sesi lokal ini."),
           el("p", { class: "muted-note" }, [
-            "Masuk dengan Azure CLI (",
+            "Klik ",
+            el("strong", null, "Hubungkan Azure (@student.its.ac.id)"),
+            " di atas, atau masuk dengan Azure CLI (",
             el("code", null, "az login"),
-            ") atau gunakan Managed Identity (",
-            el("code", null, "AZURE_CLIENT_ID"),
             ") untuk mengakses storage account ",
             el("code", null, accountName),
             ".",
           ]),
-          el("pre", { class: "code-block" }, "az login\n# lalu klik Periksa Koneksi Azure di atas"),
+          el("pre", { class: "code-block" }, "python -m nfp azure login\n# atau az login, lalu klik Periksa Koneksi Azure"),
         ]);
         body.appendChild(box);
         return;
@@ -1701,7 +2373,7 @@
         impBtn.addEventListener("click", () => importAzureCase(cid, sha, impBtn));
         tbody.appendChild(
           el("tr", null, [
-            el("td", null, el("strong", null, cid)),
+            el("td", null, [el("strong", null, cid)]),
             el("td", { class: "mono" }, shortHash(sha)),
             el("td", null, (item.blobs || item.files || []).join(", ") || "STIX / run.json"),
             el("td", null, [impBtn]),
@@ -1717,6 +2389,10 @@
   }
 
   async function importAzureCase(caseId, sha256, btn) {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     btn.disabled = true;
     btn.textContent = "Mengimpor...";
     try {
@@ -1737,6 +2413,10 @@
   }
 
   async function connectAzureInteractive() {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const btn = $("btn-azure-connect");
     const banner = $("azure-auth-banner");
     btn.disabled = true;
@@ -1754,6 +2434,7 @@
       showToast("Terhubung ke Azure Vault: " + (res.username || res.storage_account));
       await loadStatus();
       await loadAzureCases();
+      await loadAzureWorkbench();
     } catch (err) {
       showToast("Login Azure belum berhasil: " + err.message);
       if (banner) {
@@ -1767,6 +2448,10 @@
   }
 
   async function logoutAzureSession() {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const btn = $("btn-azure-logout");
     btn.disabled = true;
     try {
@@ -1776,8 +2461,10 @@
         body: JSON.stringify({}),
       });
       state.azureData = null;
+      state.workbenchData = null;
       await loadStatus();
       await loadAzureCases();
+      await loadAzureWorkbench();
       showToast("Sesi Azure lokal telah diputus.");
     } catch (err) {
       showToast("Gagal memutus sesi Azure: " + err.message);
@@ -1788,6 +2475,10 @@
 
   async function handleWormUploadSubmit(ev) {
     ev.preventDefault();
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const confirmBox = $("worm-confirm");
     const statusEl = $("worm-upload-status");
     const slug = ($("worm-case-slug").value || "").trim();
@@ -1844,6 +2535,10 @@
    * Native <dialog> Modal: Run Real PCAP or 1-Click Synthetic Demo Job
    * ---------------------------------------------------------------------- */
   function openRunDialog(initialTab) {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
     const dlg = $("run-dialog");
     $("job-progress-panel").hidden = true;
     $("job-error-msg").hidden = true;
@@ -1883,12 +2578,7 @@
 
     panel.hidden = false;
     $("job-progress-title").textContent = `Kasus: ${job.case_id}`;
-    const labelMap = {
-      queued: "ANTRI",
-      running: "BERJALAN",
-      completed: "SELESAI",
-      failed: "GAGAL",
-    };
+    const labelMap = { queued: "ANTRI", running: "BERJALAN", completed: "SELESAI", failed: "GAGAL" };
     const statusText = labelMap[job.status] || String(job.status || "").toUpperCase();
     statusBadge.textContent = statusText;
     statusBadge.className = "status-tag " + statusTagClass(statusText);
@@ -2001,6 +2691,15 @@
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
+    // Direct Pop-Up Trigger from Nav "Tanya AI" & Mobile Nav "Tanya AI"
+    document.querySelectorAll('[data-open-popup="true"]').forEach((btn) => {
+      btn.addEventListener("click", () => openAiPopup());
+    });
+
+    document.querySelectorAll("[data-inspector-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => setInspectorMode(btn.dataset.inspectorMode));
+    });
+
     $("case-select").addEventListener("change", (e) => {
       if (e.target.value) loadCaseDetail(e.target.value);
     });
@@ -2040,7 +2739,7 @@
     $("btn-zoom-fit").addEventListener("click", fitCanvas);
 
     // Top runtime pill shortcuts
-    $("pill-ollama").addEventListener("click", openAiPopup);
+    $("pill-ollama").addEventListener("click", () => openAiPopup());
     $("pill-azure").addEventListener("click", () => {
       switchView("azure");
       const connectBtn = $("btn-azure-connect");
@@ -2063,8 +2762,8 @@
       switchView(state.view === "pipeline" ? "timeline" : "pipeline");
     });
     $("gstep-4").addEventListener("click", () => {
-      if (state.caseDetail && state.caseDetail.report && state.caseDetail.report.pdf_url) {
-        window.open(state.caseDetail.report.pdf_url, "_blank", "noopener");
+      if (state.caseDetail && state.caseDetail.report && state.caseDetail.report.has_pdf) {
+        window.open(artifactUrl(state.caseDetail.case_id, "report.pdf", state.caseDetail.report.pdf_url), "_blank", "noopener");
       }
       openAiPopup();
     });
@@ -2075,6 +2774,12 @@
     $("btn-ai-expand").addEventListener("click", () => {
       $("ai-popup").classList.toggle("is-expanded");
     });
+    $("btn-ai-archive").addEventListener("click", () => {
+      closeAiPopup();
+      switchView("ask");
+    });
+    $("btn-ask-back-pipeline").addEventListener("click", () => switchView("pipeline"));
+
     document.querySelectorAll("[data-popup-prompt]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("popup-ask-input").value = btn.dataset.popupPrompt;
@@ -2089,23 +2794,19 @@
       }
     });
 
-    // Azure live connect, logout & WORM upload
-    $("btn-azure-connect").addEventListener("click", connectAzureInteractive);
-    $("btn-azure-logout").addEventListener("click", logoutAzureSession);
-    $("azure-worm-form").addEventListener("submit", handleWormUploadSubmit);
-
-    window.addEventListener("resize", scheduleEdgeRecompute);
-
     $("btn-open-run").addEventListener("click", () => openRunDialog("upload"));
-    $("rail-btn-run").addEventListener("click", () => openRunDialog("upload"));
     $("btn-canvas-run").addEventListener("click", () => openRunDialog("upload"));
     $("btn-catalog-run").addEventListener("click", () => openRunDialog("upload"));
     $("btn-empty-upload").addEventListener("click", () => openRunDialog("upload"));
     $("btn-empty-demo").addEventListener("click", () => openRunDialog("demo"));
 
-    $("rail-btn-refresh").addEventListener("click", async () => {
+    $("btn-top-refresh").addEventListener("click", async () => {
       await loadStatus();
       await loadCases(state.activeCaseId);
+      if (state.view === "azure") {
+        await loadAzureCases();
+        await loadAzureWorkbench();
+      }
       showToast("Data studio diperbarui.");
     });
 
@@ -2117,7 +2818,7 @@
     });
     $("tl-search").addEventListener("input", applyTimelineFilters);
 
-    // Ask AI view
+    // Full Ask archive view
     document.querySelectorAll(".prompt-chip[data-prompt]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("ask-input").value = btn.dataset.prompt;
@@ -2126,9 +2827,13 @@
     });
     $("ask-form").addEventListener("submit", handleAskSubmit);
 
-    // Azure & Catalog view
+    // Azure, Workbench & Catalog view
     $("btn-refresh-catalog").addEventListener("click", () => loadCases(state.activeCaseId));
     $("btn-refresh-azure").addEventListener("click", loadAzureCases);
+    $("btn-refresh-workbench").addEventListener("click", loadAzureWorkbench);
+    $("btn-azure-connect").addEventListener("click", connectAzureInteractive);
+    $("btn-azure-logout").addEventListener("click", logoutAzureSession);
+    $("azure-worm-form").addEventListener("submit", handleWormUploadSubmit);
 
     // Dialog events
     $("btn-close-dialog").addEventListener("click", closeRunDialog);
@@ -2143,13 +2848,18 @@
       switchView("pipeline");
     });
 
-    // Click backdrop to close native dialog
     $("run-dialog").addEventListener("click", (e) => {
       if (e.target === $("run-dialog")) closeRunDialog();
     });
+
+    window.addEventListener("resize", scheduleEdgeRecompute);
   }
 
   async function init() {
+    if (isStaticMode()) {
+      const sb = $("static-mode-banner");
+      if (sb) sb.hidden = false;
+    }
     bindEvents();
     setupCanvasObservers();
     fitCanvas();

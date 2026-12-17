@@ -35,7 +35,11 @@ from nfp.report.pdf import write_pdf
 from nfp.report.timeline import write_timeline
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+FONTS_DIR = Path(__file__).resolve().parents[1] / "report" / "fonts"
+LOGOS_DIR = STATIC_DIR / "logos"
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
+DOCS_ASSETS_DIR = WORKSPACE_ROOT / "docs" / "assets"
+DOCS_LOGOS_DIR = DOCS_ASSETS_DIR / "logos"
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024
 
@@ -43,6 +47,7 @@ STUDIO_CSP = (
     "default-src 'self'; "
     "style-src 'self'; "
     "script-src 'self'; "
+    "font-src 'self'; "
     "img-src 'self' data:; "
     "frame-src 'self'"
 )
@@ -58,6 +63,33 @@ STATIC_MIME: dict[str, str] = {
     "index.html": "text/html; charset=utf-8",
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+}
+
+ALLOWED_FONTS: dict[str, str] = {
+    "GoogleSans-Regular.ttf": "font/ttf",
+    "GoogleSans-Medium.ttf": "font/ttf",
+    "GoogleSans-SemiBold.ttf": "font/ttf",
+    "GoogleSans-Bold.ttf": "font/ttf",
+    "GoogleSans-Italic.ttf": "font/ttf",
+    "GoogleSans-BoldItalic.ttf": "font/ttf",
+    "GoogleSansCode-Regular.ttf": "font/ttf",
+    "GoogleSansCode-Medium.ttf": "font/ttf",
+    "GoogleSansCode-Bold.ttf": "font/ttf",
+}
+
+ALLOWED_LOGOS: dict[str, str] = {
+    "its.png": "image/png",
+    "azure.svg": "image/svg+xml",
+    "wireshark.svg": "image/svg+xml",
+    "zeek.png": "image/png",
+    "ollama.svg": "image/svg+xml",
+    "qwen.svg": "image/svg+xml",
+    "python.svg": "image/svg+xml",
+    "sqlite.svg": "image/svg+xml",
+    "docker.svg": "image/svg+xml",
+    "githubactions.svg": "image/svg+xml",
+    "mitre-attack.svg": "image/svg+xml",
+    "stix.svg": "image/svg+xml",
 }
 
 ALLOWED_ARTIFACTS: dict[str, str] = {
@@ -466,15 +498,27 @@ def _load_integrity(case_dir: Path, expected_head: str | None = None, evidence_d
     )
 
 
+def _read_text_tail(path: Path, max_lines: int = 120) -> list[str]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return raw[-max_lines:] if len(raw) > max_lines else raw
+
+
 def _load_azure_meta(case_dir: Path) -> dict[str, Any] | None:
     search_dirs = [case_dir]
-    if (case_dir / "azure").is_dir():
+    if (case_dir / "azure").is_dir() and not (case_dir / "azure").is_symlink():
         search_dirs.append(case_dir / "azure")
-    stix_files = sorted(p for d in search_dirs for p in d.glob("*.stix.json") if p.is_file())
-    tsr_files = sorted(p for d in search_dirs for p in d.glob("*.tsr") if p.is_file())
+    stix_files = sorted(p for d in search_dirs for p in d.glob("*.stix.json") if p.is_file() and not p.is_symlink())
+    tsr_files = sorted(p for d in search_dirs for p in d.glob("*.tsr") if p.is_file() and not p.is_symlink())
     run_json = next((_read_json_safe(d / "run.json") for d in search_dirs if (d / "run.json").is_file()), None)
     retrohunt = next((_read_json_safe(d / "retrohunt.json") for d in search_dirs if (d / "retrohunt.json").is_file()), None)
-    if not (stix_files or tsr_files or run_json or retrohunt):
+    run_log_path = next((d / "run.log" for d in search_dirs if (d / "run.log").is_file() and not (d / "run.log").is_symlink()), None)
+    run_log_lines = _read_text_tail(run_log_path, max_lines=120) if run_log_path is not None else []
+    if not (stix_files or tsr_files or run_json or retrohunt or run_log_lines):
         return None
 
     stix_summary: dict[str, Any] | None = None
@@ -498,9 +542,11 @@ def _load_azure_meta(case_dir: Path) -> dict[str, Any] | None:
     return {
         "has_stix": bool(stix_files),
         "has_tsr": bool(tsr_files),
+        "has_run_log": bool(run_log_lines),
         "stix_files": [p.name for p in stix_files],
         "tsr_files": [p.name for p in tsr_files],
         "run_json": run_json,
+        "run_log": run_log_lines,
         "retrohunt": retrohunt,
         "stix_summary": stix_summary,
     }
@@ -980,26 +1026,234 @@ def load_case_detail(case_id: str, case_dir: Path, cases_dir: Path) -> dict[str,
     except ValueError:
         rel_path = case_id
 
+    extract_payload = {
+        "engine": manifest["extractor_engine"] or ("zeek+sqlite" if zeek_counts else "tidak diketahui"),
+        "zeek_counts": zeek_counts,
+        "zeek_samples": zeek_samples,
+        "hosts": hosts,
+        "http_objects": http_objects,
+        "packet_count": packet_count,
+        "sample_packets": sample_packets,
+    }
+
+    terminal_views = _build_terminal_views(
+        case_id=case_id,
+        rel_path=rel_path,
+        manifest=manifest,
+        integrity=integrity,
+        custody=custody,
+        extract_info=extract_payload,
+        alerts=alerts,
+        agent_payload=agent_payload,
+        report_payload=report_payload,
+        azure_meta=azure_meta,
+    )
+
     return {
         "case_id": case_id,
         "path": rel_path,
         "manifest": manifest,
         "integrity": integrity,
         "custody": custody,
-        "extract": {
-            "engine": manifest["extractor_engine"] or ("zeek+sqlite" if zeek_counts else "tidak diketahui"),
-            "zeek_counts": zeek_counts,
-            "zeek_samples": zeek_samples,
-            "hosts": hosts,
-            "http_objects": http_objects,
-            "packet_count": packet_count,
-            "sample_packets": sample_packets,
-        },
+        "extract": extract_payload,
         "alerts": alerts,
         "agent": agent_payload,
         "report": report_payload,
         "azure_meta": azure_meta,
         "nodes": nodes,
+        "terminal_views": terminal_views,
+    }
+
+
+def _build_terminal_views(
+    *,
+    case_id: str,
+    rel_path: str,
+    manifest: dict[str, Any],
+    integrity: dict[str, Any],
+    custody: list[dict[str, Any]],
+    extract_info: dict[str, Any],
+    alerts: list[dict[str, Any]],
+    agent_payload: dict[str, Any],
+    report_payload: dict[str, Any],
+    azure_meta: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Build authentic per-step Azure Workbench & Local CLI views from real case artifacts."""
+    pcap_name = manifest.get("file") or "evidence.pcap"
+    case_arg = f"cases/{rel_path}"
+    azure_slug = case_id[6:] if case_id.startswith("azure-") else case_id
+    run_log_tail = (azure_meta.get("run_log") or []) if isinstance(azure_meta, dict) else []
+
+    collect_lines = [
+        f"file             : {pcap_name}",
+        f"format           : {manifest.get('format') or '-'} ({manifest.get('size_bytes') or 0} bytes)",
+        f"packets          : {manifest.get('packets') or 0}",
+        f"window_utc       : {manifest.get('first_utc') or '-'} .. {manifest.get('last_utc') or '-'}",
+        f"keylog_source    : {manifest.get('keylog_source') or 'none'}",
+        f"extractor_engine : {manifest.get('extractor_engine') or extract_info.get('engine') or '-'}",
+        f"evidence_sha256  : {manifest.get('evidence_sha256') or 'belum tercatat'}",
+    ]
+    if run_log_tail:
+        collect_lines.append("")
+        collect_lines.append("# --- Azure job-nfp run.log (awal) ---")
+        collect_lines.extend(run_log_tail[:12])
+
+    protect_lines = [
+        f"Kasus        : {case_arg}",
+        f"Entri log    : {integrity.get('entries', 0)}",
+        f"Berkas dicek : {integrity.get('files_checked', 0)}",
+        f"Hash akhir   : {integrity.get('head') or '-'}",
+        f"STATUS       : {integrity.get('status') or '-'} ({'case_closed' if integrity.get('closed') else 'open'})",
+    ]
+    for prob in (integrity.get("problems") or [])[:5]:
+        protect_lines.append(f"  [X] {prob}")
+    for warn in (integrity.get("warnings") or [])[:5]:
+        protect_lines.append(f"  [!] {warn}")
+    if custody:
+        protect_lines.append("")
+        protect_lines.append("# --- Tail custody.jsonl ---")
+        for e in custody[-6:]:
+            protect_lines.append(
+                f"{e.get('ts_utc', '-')} | {e.get('action', '-'):20s} | {e.get('module', '-'):8s} | {e.get('path') or '-'}"
+            )
+
+    extract_lines = [f"engine           : {extract_info.get('engine') or '-'}"]
+    for log_name, cnt in (extract_info.get("zeek_counts") or {}).items():
+        extract_lines.append(f"zeek/{log_name}.log : {cnt} rows")
+    extract_lines.append(f"hosts.json       : {len(extract_info.get('hosts') or [])} hosts")
+    extract_lines.append(f"http_objects     : {len(extract_info.get('http_objects') or [])} quarantined files")
+    extract_lines.append(f"packets.sqlite   : {extract_info.get('packet_count', 0)} frames indexed")
+    samples = extract_info.get("sample_packets") or []
+    if samples:
+        extract_lines.append("")
+        extract_lines.append("# --- Sample packets.sqlite (first 5 frames) ---")
+        for pkt in samples[:5]:
+            extract_lines.append(
+                f"frame={pkt.get('frame_number')} ts={pkt.get('ts_utc')} "
+                f"{pkt.get('src_ip')}:{pkt.get('src_port')} -> {pkt.get('dst_ip')}:{pkt.get('dst_port')} ({pkt.get('proto')})"
+            )
+
+    detect_lines = [f"total_alerts : {len(alerts)}"]
+    for a in alerts[:10]:
+        att = ",".join(a.get("attack") or []) or "-"
+        detect_lines.append(
+            f"[{str(a.get('severity', 'low')).upper():8s}] {a.get('alert_id')} {a.get('type')} "
+            f"{a.get('src')} -> {a.get('dst')} | ATT&CK={att} | {a.get('wireshark_filter') or '-'}"
+        )
+    if not alerts:
+        detect_lines.append("0 alert terdeteksi pada ambang aturan saat ini.")
+
+    agent_lines = [
+        f"mode             : {agent_payload.get('mode') or 'belum jalan'} (requested={agent_payload.get('requested_mode') or '-'})",
+        f"handoff_verified : {agent_payload.get('handoff_verified')}",
+        f"verified_claims  : {agent_payload.get('verified_count', 0)}",
+        f"rejected_claims  : {agent_payload.get('rejected_count', 0)}",
+        f"tool_calls       : {agent_payload.get('tool_calls', 0)}",
+    ]
+    if agent_payload.get("handoff_error"):
+        agent_lines.append(f"[X] handoff_error: {agent_payload['handoff_error']}")
+    for row in (agent_payload.get("trace") or [])[-8:]:
+        agent_lines.append(json.dumps(row, ensure_ascii=False))
+
+    rejected_findings = [f for f in (agent_payload.get("findings") or []) if f.get("verified") is not True]
+    quarantine_lines = [f"quarantined_claims : {len(rejected_findings)}"]
+    for rf in rejected_findings[:8]:
+        quarantine_lines.append(
+            f"[DITOLAK] {rf.get('alert_id') or '-'} | uid={rf.get('zeek_uid') or '-'} | frame={rf.get('frame_number') or '-'}"
+        )
+        quarantine_lines.append(f"  reason: {rf.get('reason') or '-'}")
+        mm = rf.get("mismatch")
+        if isinstance(mm, dict) and mm.get("checks_failed"):
+            quarantine_lines.append(f"  checks_failed: {', '.join(mm['checks_failed'])}")
+    if not rejected_findings:
+        quarantine_lines.append("Tidak ada klaim dikarantina pada kasus ini.")
+
+    report_lines = [
+        f"timeline.html : {'TERSEDIA' if report_payload.get('has_html') else 'BELUM ADA'}",
+        f"report.pdf    : {'TERSEDIA' if report_payload.get('has_pdf') else 'BELUM ADA'}",
+        f"integrity     : {integrity.get('status') or '-'}",
+        f"alerts        : {len(alerts)}",
+        f"verified_5b   : {agent_payload.get('verified_count', 0)}",
+    ]
+
+    azure_lines: list[str] = []
+    if isinstance(azure_meta, dict):
+        azure_lines.append(f"stix_files : {', '.join(azure_meta.get('stix_files') or []) or '-'}")
+        azure_lines.append(f"tsr_files  : {', '.join(azure_meta.get('tsr_files') or []) or '-'}")
+        if isinstance(azure_meta.get("run_json"), dict):
+            rj = azure_meta["run_json"]
+            azure_lines.append(f"blob       : {rj.get('blob') or '-'}")
+            azure_lines.append(f"finished   : {rj.get('finished') or '-'}")
+            if isinstance(rj.get("summary"), dict):
+                azure_lines.append(f"summary    : {json.dumps(rj['summary'], ensure_ascii=False)}")
+        if run_log_tail:
+            azure_lines.append("")
+            azure_lines.append("# --- Live Azure job-nfp run.log (tail) ---")
+            azure_lines.extend(run_log_tail[-40:])
+    else:
+        azure_lines.extend([
+            f"storage_account : {DEFAULT_RESOURCE_GROUPS['evidence']} / stnfpkel3ev1212",
+            "status          : Kasus lokal (belum diimpor dari container cases Azure)",
+            f"petunjuk        : wb submit {pcap_name} --case {azure_slug}",
+        ])
+
+    return {
+        "collect": {
+            "title": "1. Collect (Akuisisi PCAP & Manifest)",
+            "shell_label": "wb-arya@rg-nfp-app | job-nfp",
+            "azure_cmd": f"wb submit {pcap_name} --case {azure_slug}",
+            "local_cmd": f"python -m nfp run --pcap {pcap_name} --out {case_arg}",
+            "output_lines": collect_lines,
+        },
+        "protect": {
+            "title": "2. Protect (Verifikasi Rantai SHA-256 RFC 3227)",
+            "shell_label": "wb-arya@rg-nfp-app | custody",
+            "azure_cmd": f"wb verify {azure_slug}",
+            "local_cmd": f"python -m nfp verify --case {case_arg}" + (f" --head {integrity['head']}" if integrity.get("head") else ""),
+            "output_lines": protect_lines,
+        },
+        "extract": {
+            "title": "3. Extract (Zeek + tshark + SQLite)",
+            "shell_label": "wb-arya@rg-nfp-app | job-nfp",
+            "azure_cmd": f"wb replay {azure_slug}",
+            "local_cmd": f"python -m nfp run --pcap {pcap_name} --out {case_arg} --engine auto",
+            "output_lines": extract_lines,
+        },
+        "detect": {
+            "title": "4. Detect (Rule Deterministik & JA4 Watchlist)",
+            "shell_label": "wb-arya@rg-nfp-app | rules",
+            "azure_cmd": "wb rules list && wb status",
+            "local_cmd": f"python -m nfp detect --case {case_arg}",
+            "output_lines": detect_lines,
+        },
+        "agent": {
+            "title": "5b. Forensic Triage Agent & Citation Verifier",
+            "shell_label": "nfp-agent@local | ollama",
+            "azure_cmd": f"python -m nfp triage --case {case_arg} --ai-mode local",
+            "local_cmd": f"python -m nfp ask --case {case_arg} --query \"Ringkas kill-chain host terdampak\" --ai-mode local",
+            "output_lines": agent_lines,
+        },
+        "quarantine": {
+            "title": "Audit 5b (Karantina Klaim Ditolak Verifier)",
+            "shell_label": "nfp-verifier@local | quarantine",
+            "azure_cmd": f"python -m nfp verify --case {case_arg}",
+            "local_cmd": f"python -m nfp triage --case {case_arg} --ai-mode off --out {case_arg}-audit",
+            "output_lines": quarantine_lines,
+        },
+        "report": {
+            "title": "5. Report (Corporate DFIR PDF & Timeline HTML)",
+            "shell_label": "nfp-report@local | pdf+html",
+            "azure_cmd": f"wb cases {azure_slug}",
+            "local_cmd": f"python -m nfp report --case {case_arg}",
+            "output_lines": report_lines,
+        },
+        "azure": {
+            "title": "Cloud Vault (Azure Blob WORM, job-nfp & wb-arya)",
+            "shell_label": "wb-arya@rg-nfp-app | job-nfp",
+            "azure_cmd": f"az containerapp job execution list -n job-nfp -g rg-nfp-app -o table && wb cases {azure_slug}",
+            "local_cmd": "python -m nfp azure status && python -m nfp azure list",
+            "output_lines": azure_lines,
+        },
     }
 
 
@@ -1430,6 +1684,16 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
             self._serve_static("index.html")
             return
 
+        if raw_path.startswith("/static/fonts/"):
+            font_name = raw_path[len("/static/fonts/") :]
+            self._serve_font(font_name)
+            return
+
+        if raw_path.startswith("/static/logos/"):
+            logo_name = raw_path[len("/static/logos/") :]
+            self._serve_logo(logo_name)
+            return
+
         if raw_path.startswith("/static/"):
             filename = raw_path[len("/static/") :]
             self._serve_static(filename)
@@ -1445,6 +1709,10 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
 
         if raw_path == "/api/azure/cases":
             self._handle_azure_cases()
+            return
+
+        if raw_path == "/api/azure/workbench":
+            self._handle_azure_workbench()
             return
 
         if raw_path.startswith("/api/jobs/"):
@@ -1534,6 +1802,32 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, "Berkas statis tidak tersedia.")
             return
         self._send_bytes(HTTPStatus.OK, target.read_bytes(), STATIC_MIME[filename])
+
+    def _serve_font(self, filename: str) -> None:
+        if filename not in ALLOWED_FONTS:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Berkas font tidak ditemukan.")
+            return
+        target = FONTS_DIR / filename
+        if not target.is_file() or target.is_symlink() or not _is_contained(target, FONTS_DIR):
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Berkas font lokal belum tersedia.")
+            return
+        self._send_bytes(HTTPStatus.OK, target.read_bytes(), ALLOWED_FONTS[filename])
+
+    def _serve_logo(self, filename: str) -> None:
+        if filename not in ALLOWED_LOGOS:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Berkas logo tidak ditemukan.")
+            return
+        candidates: list[tuple[Path, Path]] = [
+            (LOGOS_DIR / filename, LOGOS_DIR),
+            (DOCS_LOGOS_DIR / filename, DOCS_LOGOS_DIR),
+        ]
+        if filename == "its.png":
+            candidates.append((DOCS_ASSETS_DIR / "logo-its.png", DOCS_ASSETS_DIR))
+        for target, root in candidates:
+            if target.is_file() and not target.is_symlink() and _is_contained(target, root):
+                self._send_bytes(HTTPStatus.OK, target.read_bytes(), ALLOWED_LOGOS[filename])
+                return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "Berkas logo lokal belum tersedia.")
 
     def _handle_status(self) -> None:
         self._send_json(
@@ -1949,6 +2243,60 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+    def _handle_azure_workbench(self) -> None:
+        account = self.server.storage_account
+        fallback = {
+            "connected": False,
+            "storage_account": account,
+            "subscription_id": DEFAULT_SUBSCRIPTION_ID,
+            "resource_groups": dict(DEFAULT_RESOURCE_GROUPS),
+            "username": None,
+            "auth_source": "none",
+            "resources": [],
+            "job_executions": [],
+            "workbenches": [],
+            "workbench_logs": {
+                "container_group": "wb-arya",
+                "container": "workbench",
+                "lines": [],
+                "line_count": 0,
+                "error": None,
+            },
+            "active_rules": {
+                "detectors_loaded": False,
+                "detectors": None,
+                "ja4_loaded": False,
+                "ja4_count": 0,
+                "ja4_entries": [],
+                "error": None,
+            },
+            "error": "Telemetri live Azure Workbench belum tersedia atau sesi Azure belum login.",
+        }
+        try:
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+        except ImportError:
+            self._send_json(HTTPStatus.OK, fallback)
+            return
+
+        fn = getattr(azure_mod, "get_azure_workbench_telemetry", None)
+        if fn is None:
+            status = probe_azure(account)
+            fallback["connected"] = bool(status.get("connected"))
+            fallback["username"] = status.get("username")
+            fallback["error"] = status.get("error") or fallback["error"]
+            self._send_json(HTTPStatus.OK, fallback)
+            return
+
+        try:
+            data = fn(account)
+            if isinstance(data, dict):
+                merged = {**fallback, **data}
+                self._send_json(HTTPStatus.OK, merged)
+                return
+        except Exception as exc:
+            fallback["error"] = str(exc)
+        self._send_json(HTTPStatus.OK, fallback)
+
     def _handle_azure_import(self) -> None:
         try:
             body = self._read_json_body()
@@ -1993,14 +2341,39 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
 
         imported_dir = Path(res["dest_dir"]) if isinstance(res, dict) and res.get("dest_dir") else (self.server.cases_dir / dest_id)
         final_id = imported_dir.name
-        self._send_json(
-            HTTPStatus.OK,
-            {
-                "case_id": final_id,
-                "source_case_id": case_id,
-                "result": res if isinstance(res, dict) else {"imported": True},
-            },
-        )
+        payload: dict[str, Any] = {
+            "case_id": final_id,
+            "source_case_id": case_id,
+            "result": res if isinstance(res, dict) else {"imported": True},
+        }
+        want_local_run = bool(body.get("run_local", False))
+        pcap_str = res.get("pcap_path") if isinstance(res, dict) else None
+        if want_local_run and isinstance(pcap_str, str) and Path(pcap_str).is_file():
+            ai_mode = str(body.get("ai_mode") or "local").strip().lower()
+            if ai_mode not in ("local", "off"):
+                ai_mode = "local"
+            engine = str(body.get("engine") or "auto").strip().lower()
+            if engine not in ("auto", "native", "docker", "wsl", "python"):
+                engine = "auto"
+            job = self.server.job_manager.create("pcap", final_id)
+            thread = threading.Thread(
+                target=_run_real_pcap_job,
+                args=(
+                    self.server.job_manager,
+                    job["job_id"],
+                    self.server.cases_dir,
+                    final_id,
+                    Path(pcap_str).resolve(),
+                    None,
+                    ai_mode,
+                    engine,
+                ),
+                daemon=True,
+            )
+            thread.start()
+            payload["job_id"] = job["job_id"]
+            payload["job"] = job
+        self._send_json(HTTPStatus.OK, payload)
 
     def _handle_azure_connect(self) -> None:
         try:
