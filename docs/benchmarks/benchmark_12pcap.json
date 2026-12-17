@@ -1,0 +1,1149 @@
+{
+  "generated_utc": "2026-12-17T15:27:07Z",
+  "total_pcaps": 12,
+  "all_verify_pass": true,
+  "live_wb_arya_state": {
+    "ok": true,
+    "workbench": "wb-arya",
+    "provisioning_state": "Succeeded",
+    "group_state": "Succeeded",
+    "container_name": "workbench",
+    "container_state": "Terminated",
+    "running": false,
+    "exit_code": 0,
+    "start_time": "2026-12-16T11:36:26.832Z",
+    "finish_time": "2026-12-16T11:45:30.101Z"
+  },
+  "tamper_sabotage_test": {
+    "case_id": "bench-unit42-quiz",
+    "target": "working/evidence.pcap (1-byte bit flip)",
+    "status": "GAGAL",
+    "problems": [
+      "artefak berubah: working/evidence.pcap\n      tercatat 7349b0cab7fbc605f31dd7db95748a23b16b3fc2f5d370a7afb3e99cd9f17c8e\n      sekarang 5fe06793e6f5825f701abb10e2be54d9b1a00ff79497cb65cf66401ace8be0e6"
+    ]
+  },
+  "synthetic_eval_stdout": [
+    "[OK] c2_beacon: TP=1 FP=0 FN=0 (docFP=0) P=1.00 R=1.00 F1=1.00",
+    "[OK] dns_tunneling: TP=1 FP=0 FN=0 (docFP=0) P=1.00 R=1.00 F1=1.00",
+    "TOTAL: TP=2 FP=0 FN=0 | Precision=1.00 Recall=1.00 F1=1.00"
+  ],
+  "benchmarks": [
+    {
+      "case_id": "bench-unit42-quiz",
+      "file": "2023-07-Unit42-Wireshark-quiz.pcap",
+      "source": "Palo Alto Unit 42 / MTA",
+      "scenario": "HTTP C2 PowerShell/AV Recon & Masqueraded Download",
+      "format": "pcap",
+      "size_bytes": 1419604,
+      "evidence_sha256": "7349b0cab7fbc605f31dd7db95748a23b16b3fc2f5d370a7afb3e99cd9f17c8e",
+      "packets": 2497,
+      "first_utc": "2023-07-10T22:39:22.849048Z",
+      "last_utc": "2023-07-10T22:39:58.364177Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 29,
+      "zeek_counts": {
+        "conn": 119,
+        "dns": 34,
+        "files": 3,
+        "http": 3,
+        "ssl": 20
+      },
+      "http_objects_count": 3,
+      "http_objects": [
+        {
+          "zeek_uid": "C8wcFmYgkwta9B7P57",
+          "sha256": "abc074e8c11608e0b0accd67106b0f4c91b7056d0756227fba77ec0eda248612",
+          "filename": "FsPKI29vp9kC1rPj4Q.bin",
+          "quarantine_file": "FsPKI29vp9kC1rPj4Q.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 14,
+          "uri": "/?status=start&av=Windows%20Defender",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        },
+        {
+          "zeek_uid": "C8wcFmYgkwta9B7P57",
+          "sha256": "abc074e8c11608e0b0accd67106b0f4c91b7056d0756227fba77ec0eda248612",
+          "filename": "F29qFCNtHpw4eYQW52.bin",
+          "quarantine_file": "F29qFCNtHpw4eYQW52.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 14,
+          "uri": "/?status=install",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        },
+        {
+          "zeek_uid": "CxeCMYh3TycUf27Em5",
+          "sha256": "5b111ef9f2dbaf8e8870567dc8e2302efe2b0feb9d4ba62ce74c1039ab663523",
+          "filename": "czx.jpg",
+          "quarantine_file": "F0jnkd6mv445AQuDVt.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 169,
+          "uri": "/data/czx.jpg",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        }
+      ],
+      "quarantine_encodings": [
+        "raw"
+      ],
+      "alerts_count": 2,
+      "alert_types": [
+        "http_c2"
+      ],
+      "attack_techniques": [
+        "T1036",
+        "T1059.001",
+        "T1071.001",
+        "T1105"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 85,
+          "src": "10.7.10.47",
+          "dst": "195.161.114.3:80",
+          "attack": [
+            "T1071.001",
+            "T1059.001"
+          ],
+          "frames_count": 10,
+          "reasons": [
+            "User-Agent scripting/LOLBin (Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.3031) pada HTTP eksternal ke 623start.site/?status=start&av=Windows%20Defender",
+            "parameter recon/staging AV terdeteksi pada URI HTTP eksternal (623start.site/?status=start&av=Windows%20Defender)",
+            "User-Agent scripting/LOLBin (Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.3031) pada HTTP eksternal ke 623start.site/?status=install"
+          ]
+        },
+        {
+          "alert_id": "A-0002",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 78,
+          "src": "10.7.10.47",
+          "dst": "92.118.151.9:80",
+          "attack": [
+            "T1105",
+            "T1036"
+          ],
+          "frames_count": 7,
+          "reasons": [
+            "unduhan berkamuflase ekstensi media/dokumen ke guiatelefonos.com/data/czx.jpg (User-Agent kosong; MIME respons text/html)"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 2,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "f689561b04fdf83791c248fb2f04e2fd85c9224e6d2a5a0fdba6b04f5b65f9d0"
+      },
+      "duration_sec": 0.538,
+      "pdf_pages": 8,
+      "custody_head": "c3d388e7bbdfce2fa5b158bd4aeb098c2b559f290a2043e582790bd21ebbdbfe",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 22,
+        "files_checked": 19,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-elastic-dns-tunnel",
+      "file": "elastic-dns-tunnel-iodine.pcap",
+      "source": "Elastic Security Analytics (iodine)",
+      "scenario": "DNS Tunneling (222 subdomain unik, TXT/NULL)",
+      "format": "pcap",
+      "size_bytes": 77524,
+      "evidence_sha256": "91fd221e07107507c8327a9d9487cd7f7531a1fd87cf543b1a76160ff0609b7b",
+      "packets": 438,
+      "first_utc": "2010-08-21T02:10:40.051082Z",
+      "last_utc": "2010-08-21T02:11:04.538369Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 222,
+        "files": 0,
+        "http": 0,
+        "ssl": 0
+      },
+      "http_objects_count": 0,
+      "http_objects": [],
+      "quarantine_encodings": [],
+      "alerts_count": 1,
+      "alert_types": [
+        "dns_tunneling"
+      ],
+      "attack_techniques": [
+        "T1071.004"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "dns_tunneling",
+          "severity": "high",
+          "score": 90,
+          "src": "10.0.2.30",
+          "dst": "10.0.2.20:53",
+          "attack": [
+            "T1071.004"
+          ],
+          "frames_count": 434,
+          "reasons": [
+            "222 subdomain unik di bawah pirate.sea (ambang 100)",
+            "panjang kueri rata-rata 47 karakter (ambang 40)",
+            "proporsi kueri TXT/NULL 100%"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 1,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "85fd52f925b12be94f563c2766d1c5089ea073e4654742caf5c7d6b98af2fb82"
+      },
+      "duration_sec": 0.4,
+      "pdf_pages": 10,
+      "custody_head": "514d4419656fa5b335c7d7fb1119934d1c4e9d1c043940ecb2a79861ca47373a",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 19,
+        "files_checked": 16,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-emotet-malware",
+      "file": "ndpi-emotet-full.pcap",
+      "source": "ntop nDPI / Emotet Sample",
+      "scenario": "Emotet Malware Infection (Executable Download + TLS)",
+      "format": "pcap",
+      "size_bytes": 101972,
+      "evidence_sha256": "1363ab24ccce422ba4abcce8503e318421aaa8644ac41c1faccc5f58adaec17f",
+      "packets": 169,
+      "first_utc": "2022-02-25T23:01:06.121611Z",
+      "last_utc": "2022-04-25T16:51:58.385458Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 9,
+      "zeek_counts": {
+        "conn": 6,
+        "dns": 0,
+        "files": 3,
+        "http": 3,
+        "ssl": 2
+      },
+      "http_objects_count": 3,
+      "http_objects": [
+        {
+          "zeek_uid": "CgzEYN93S7dnKsg5Et",
+          "sha256": "20a68a64b7ed5fe271d0132afcf98245deecb87acb8109dec98ad1c3864ace91",
+          "filename": "Elw3kPvOsZxM5",
+          "quarantine_file": "FJQyIJaoRdLUiqGkhc.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 46144,
+          "uri": "/wp-content/Elw3kPvOsZxM5/",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        },
+        {
+          "zeek_uid": "Csk57y5TTlCqgYbSob",
+          "sha256": "ca2efaf3ab5af22d1d0ded30db4de8651a665f4c29ccd23e7760ab87bf9ba9de",
+          "filename": "EGh7x6aKN3ILP.dll",
+          "quarantine_file": "F5oQwxUIfDlm99DZ38.bin.quarantine",
+          "mime_type": "application/x-dosexec",
+          "size_bytes": 7806,
+          "uri": "/video/6JvA8/",
+          "decrypted_tls": false,
+          "quarantine_encoding": "xor-0x5a",
+          "http_mime_type": "application/x-msdownload"
+        },
+        {
+          "zeek_uid": "CKWq8ikYHDX9TkiZpu",
+          "sha256": "fc2c504448b7d7fb6e8835745d520549f5d62cc1778650fbfc7beefaa9d29107",
+          "filename": "TfBXbg6gEAqeHioMEKOtCAAn73.dll",
+          "quarantine_file": "FzpTCoXOtd1ikwj6k6.bin.quarantine",
+          "mime_type": "application/x-dosexec",
+          "size_bytes": 9388,
+          "uri": "/SpryAssets/gDR/",
+          "decrypted_tls": false,
+          "quarantine_encoding": "xor-0x5a",
+          "http_mime_type": "application/x-msdownload"
+        }
+      ],
+      "quarantine_encodings": [
+        "raw",
+        "xor-0x5a"
+      ],
+      "alerts_count": 3,
+      "alert_types": [
+        "executable_download",
+        "tls_anomaly"
+      ],
+      "attack_techniques": [
+        "T1105"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "executable_download",
+          "severity": "high",
+          "score": 80,
+          "src": "10.4.20.102",
+          "dst": "107.161.178.210:80",
+          "attack": [
+            "T1105"
+          ],
+          "frames_count": 14,
+          "reasons": [
+            "unduhan eksekusi terdeteksi (MIME application/x-dosexec, berkas egh7x6akn3ilp.dll)",
+            "SHA-256 objek: ca2efaf3ab5af22d1d0ded30db4de8651a665f4c29ccd23e7760ab87bf9ba9de"
+          ]
+        },
+        {
+          "alert_id": "A-0002",
+          "type": "executable_download",
+          "severity": "high",
+          "score": 80,
+          "src": "10.4.25.101",
+          "dst": "77.105.36.156:80",
+          "attack": [
+            "T1105"
+          ],
+          "frames_count": 15,
+          "reasons": [
+            "unduhan eksekusi terdeteksi (MIME application/x-dosexec, berkas tfbxbg6geaqehiomekotcaan73.dll)",
+            "SHA-256 objek: fc2c504448b7d7fb6e8835745d520549f5d62cc1778650fbfc7beefaa9d29107"
+          ]
+        },
+        {
+          "alert_id": "A-0003",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "10.4.25.101",
+          "dst": "138.197.147.101:443",
+          "attack": [],
+          "frames_count": 32,
+          "reasons": [
+            "SNI kosong"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 3,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "5defeeca4f3a48946df233fca8d5aa17cbe7014357eb69b99f0af3e570442098"
+      },
+      "duration_sec": 0.375,
+      "pdf_pages": 8,
+      "custody_head": "b77af819a5361934966166af0963209375e6af9e2d7caba57413e0979300c9b7",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 22,
+        "files_checked": 19,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-exe-as-png",
+      "file": "ndpi-exe_download_as_png.pcap",
+      "source": "ntop nDPI / Masqueraded PE",
+      "scenario": "Windows PE .exe Disamarkan sebagai .png (Magic Sniff + XOR Quarantine)",
+      "format": "pcap",
+      "size_bytes": 95849,
+      "evidence_sha256": "e6ec75b729e395f31e0dba4ada976b173c3382e098be3785047a1c193a27ab29",
+      "packets": 100,
+      "first_utc": "2019-09-25T18:08:23.040298Z",
+      "last_utc": "2019-09-25T18:08:24.944721Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 1,
+        "http": 1,
+        "ssl": 0
+      },
+      "http_objects_count": 1,
+      "http_objects": [
+        {
+          "zeek_uid": "Cb4BGPCVXP3iz8Xsbm",
+          "sha256": "c36f2252831c61b6713b5420155c5705d1b63901e390ec9b941f8571857395d3",
+          "filename": "tablone.png",
+          "quarantine_file": "FEqebkgeTEKQn06H1a.bin.quarantine",
+          "mime_type": "application/x-dosexec",
+          "size_bytes": 88417,
+          "uri": "/tablone.png",
+          "decrypted_tls": false,
+          "quarantine_encoding": "xor-0x5a",
+          "http_mime_type": "image/png"
+        }
+      ],
+      "quarantine_encodings": [
+        "xor-0x5a"
+      ],
+      "alerts_count": 2,
+      "alert_types": [
+        "executable_download",
+        "http_c2"
+      ],
+      "attack_techniques": [
+        "T1036",
+        "T1071.001",
+        "T1105"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 82,
+          "src": "10.9.25.101",
+          "dst": "185.98.87.185:80",
+          "attack": [
+            "T1071.001",
+            "T1105",
+            "T1036"
+          ],
+          "frames_count": 100,
+          "reasons": [
+            "HTTP GET langsung ke IP eksternal 185.98.87.185 (URI /tablone.png, User-Agent WinHTTP loader/1.0)",
+            "unduhan berkamuflase ekstensi media/dokumen ke 185.98.87.185/tablone.png (MIME respons application/x-dosexec)"
+          ]
+        },
+        {
+          "alert_id": "A-0002",
+          "type": "executable_download",
+          "severity": "high",
+          "score": 80,
+          "src": "10.9.25.101",
+          "dst": "185.98.87.185:80",
+          "attack": [
+            "T1105"
+          ],
+          "frames_count": 100,
+          "reasons": [
+            "unduhan eksekusi terdeteksi (MIME application/x-dosexec, berkas tablone.png)",
+            "SHA-256 objek: c36f2252831c61b6713b5420155c5705d1b63901e390ec9b941f8571857395d3"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 2,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "e89d9d5bf56130bdf623b5fb5b9935e1b880317076df9b85af052f687ddfd4e8"
+      },
+      "duration_sec": 0.361,
+      "pdf_pages": 7,
+      "custody_head": "f0a677bb8c09b152f0e5ae199ef6b37895cc7a5c3873db68706abcb53df55048",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 20,
+        "files_checked": 17,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-exe-download",
+      "file": "ndpi-exe_download.pcap",
+      "source": "ntop nDPI / Direct PE Download",
+      "scenario": "Direct HTTP Executable Download (HTTP C2 + Executable)",
+      "format": "pcap",
+      "size_bytes": 15213,
+      "evidence_sha256": "ae4656123b69b207a7dbc8ae36493d8c0deef5e5a13f1526e253eb6daf96fa22",
+      "packets": 20,
+      "first_utc": "2019-09-25T17:54:11.004796Z",
+      "last_utc": "2019-09-25T17:54:11.760034Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 1,
+        "http": 1,
+        "ssl": 0
+      },
+      "http_objects_count": 1,
+      "http_objects": [
+        {
+          "zeek_uid": "C2N0SJ9iDx7gNcBaNi",
+          "sha256": "475ff2088827cd21d92760ddee6b19f5c9a989fc4a4932e3f79b24f4809033d0",
+          "filename": "phn34ycjtghm.exe",
+          "quarantine_file": "FMvxAunT4u45FhIWS6.bin.quarantine",
+          "mime_type": "application/x-dosexec",
+          "size_bytes": 13296,
+          "uri": "/solar.php",
+          "decrypted_tls": false,
+          "quarantine_encoding": "xor-0x5a",
+          "http_mime_type": "application/octet-stream"
+        }
+      ],
+      "quarantine_encodings": [
+        "xor-0x5a"
+      ],
+      "alerts_count": 2,
+      "alert_types": [
+        "executable_download",
+        "http_c2"
+      ],
+      "attack_techniques": [
+        "T1071.001",
+        "T1105"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 82,
+          "src": "10.9.25.101",
+          "dst": "144.91.69.195:80",
+          "attack": [
+            "T1071.001"
+          ],
+          "frames_count": 20,
+          "reasons": [
+            "HTTP GET langsung ke IP eksternal 144.91.69.195 (URI /solar.php, User-Agent pwtyyEKzNtGatwnJjmCcBLbOveCVpc)"
+          ]
+        },
+        {
+          "alert_id": "A-0002",
+          "type": "executable_download",
+          "severity": "high",
+          "score": 80,
+          "src": "10.9.25.101",
+          "dst": "144.91.69.195:80",
+          "attack": [
+            "T1105"
+          ],
+          "frames_count": 20,
+          "reasons": [
+            "unduhan eksekusi terdeteksi (MIME application/x-dosexec, berkas phn34ycjtghm.exe)",
+            "SHA-256 objek: 475ff2088827cd21d92760ddee6b19f5c9a989fc4a4932e3f79b24f4809033d0"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 2,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "a81aa8f15925a14083c1109d7f99e1c93e4847c214ce2534c172f7323fd4a010"
+      },
+      "duration_sec": 0.409,
+      "pdf_pages": 7,
+      "custody_head": "feacd10ecd81d984bae18395e0b73efc3f7263d45d8654d5c07f0eccdad20135",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 20,
+        "files_checked": 17,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-trickbot-c2",
+      "file": "ndpi-trickbot.pcap",
+      "source": "ntop nDPI / TrickBot",
+      "scenario": "TrickBot Banking Trojan HTTP C2",
+      "format": "pcap",
+      "size_bytes": 63210,
+      "evidence_sha256": "07ba066486481df65d01ee041dd6e412217f8178e9f679586a22333960673d2c",
+      "packets": 74,
+      "first_utc": "2020-12-29T18:21:47.551500Z",
+      "last_utc": "2020-12-29T18:21:55.947521Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 1,
+        "http": 1,
+        "ssl": 0
+      },
+      "http_objects_count": 1,
+      "http_objects": [
+        {
+          "zeek_uid": "CMLbuMZih6sNwYB8UY",
+          "sha256": "e650cbb86cdc8055a77ce7f43c7d2a97393047d798a8d6049ef93c41ca23e2dc",
+          "filename": "OK21pqJAtyyGBEo00sk",
+          "quarantine_file": "FeQs8EqLNosCwnWeOZ.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 56532,
+          "uri": "/OK21pqJAtyyGBEo00sk",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        }
+      ],
+      "quarantine_encodings": [
+        "raw"
+      ],
+      "alerts_count": 1,
+      "alert_types": [
+        "http_c2"
+      ],
+      "attack_techniques": [
+        "T1071.001"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 82,
+          "src": "10.12.29.101",
+          "dst": "82.118.225.196:7080",
+          "attack": [
+            "T1071.001"
+          ],
+          "frames_count": 74,
+          "reasons": [
+            "HTTP POST langsung ke IP eksternal 82.118.225.196 (URI /OK21pqJAtyyGBEo00sk, User-Agent Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0; WOW64; Trident/7.0; .NET4.0C; .NET4.0E))"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 1,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "74b901827fafa57c595f333db916b7558094af8621917c8d3a79674f677a8145"
+      },
+      "duration_sec": 0.451,
+      "pdf_pages": 6,
+      "custody_head": "eb6e6ef6c25b39ea2d3b4541cc987d2fdd1491aa9b85449571a154008225e6b3",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 20,
+        "files_checked": 17,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-ctu13-malware",
+      "file": "ctu13-malware-http.pcap",
+      "source": "Stratosphere Lab CTU-13",
+      "scenario": "Botnet Direct-IP HTTP POST C2 (/c2sock)",
+      "format": "pcap",
+      "size_bytes": 3520,
+      "evidence_sha256": "6f0fb055e2f897b0e774595d8d039e0bc290d7628e605871d231405d9c291673",
+      "packets": 20,
+      "first_utc": "2023-02-22T15:16:21.538588Z",
+      "last_utc": "2023-02-22T15:16:58.219159Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 1,
+        "http": 1,
+        "ssl": 0
+      },
+      "http_objects_count": 1,
+      "http_objects": [
+        {
+          "zeek_uid": "Cz0DgDQlpWhua5aaoZ",
+          "sha256": "ab87a8ba25decd2a5e377cde16884c747c34c6d297e9c2a492b1b2762484a74a",
+          "filename": "c2sock",
+          "quarantine_file": "FuPix1VBpHxBDCaWIi.bin.quarantine",
+          "mime_type": "text/html",
+          "size_bytes": 5,
+          "uri": "/c2sock",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        }
+      ],
+      "quarantine_encodings": [
+        "raw"
+      ],
+      "alerts_count": 1,
+      "alert_types": [
+        "http_c2"
+      ],
+      "attack_techniques": [
+        "T1071.001"
+      ],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "http_c2",
+          "severity": "high",
+          "score": 82,
+          "src": "192.168.1.108",
+          "dst": "45.9.74.78:80",
+          "attack": [
+            "T1071.001"
+          ],
+          "frames_count": 20,
+          "reasons": [
+            "HTTP POST langsung ke IP eksternal 45.9.74.78 (URI /c2sock, User-Agent TeslaBrowser/5.5)"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 1,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "b307e0d86a7043a3b3f6e5b2b8bf748366b35fa8067a4ddd2f7979c1c3e72734"
+      },
+      "duration_sec": 0.507,
+      "pdf_pages": 6,
+      "custody_head": "0f4f399429bd05d980a95f43b802f3da69bfaadd262ce2190e90c3b7f6fbe885",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 20,
+        "files_checked": 17,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-wireshark-tls",
+      "file": "wireshark.pcapng",
+      "source": "Wireshark SampleCaptures",
+      "scenario": "TLS Anomaly Multi-Stream Capture (pcapng)",
+      "format": "pcapng",
+      "size_bytes": 301260,
+      "evidence_sha256": "cfda7dab293023a3136b2eb3fd8ef375c8e2e060c2eb55c6501e4607cceb494c",
+      "packets": 1095,
+      "first_utc": "2013-09-15T21:52:16.725950Z",
+      "last_utc": "2013-09-15T21:52:17.696039Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 1,
+      "zeek_counts": {
+        "conn": 73,
+        "dns": 0,
+        "files": 0,
+        "http": 0,
+        "ssl": 70
+      },
+      "http_objects_count": 0,
+      "http_objects": [],
+      "quarantine_encodings": [],
+      "alerts_count": 4,
+      "alert_types": [
+        "tls_anomaly"
+      ],
+      "attack_techniques": [],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "127.0.0.1",
+          "dst": "127.0.0.1:4430",
+          "attack": [],
+          "frames_count": 510,
+          "reasons": [
+            "SNI kosong"
+          ]
+        },
+        {
+          "alert_id": "A-0002",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "127.0.0.1",
+          "dst": "127.0.0.1:4431",
+          "attack": [],
+          "frames_count": 240,
+          "reasons": [
+            "SNI kosong"
+          ]
+        },
+        {
+          "alert_id": "A-0003",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "127.0.0.1",
+          "dst": "127.0.0.1:4433",
+          "attack": [],
+          "frames_count": 180,
+          "reasons": [
+            "SNI kosong"
+          ]
+        },
+        {
+          "alert_id": "A-0004",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "127.0.0.1",
+          "dst": "127.0.0.1:4432",
+          "attack": [],
+          "frames_count": 120,
+          "reasons": [
+            "SNI kosong"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 4,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "2940ee77639ae950517dc6895d0eeb875488863ca83473209d1436ce5cccbeb1"
+      },
+      "duration_sec": 0.492,
+      "pdf_pages": 7,
+      "custody_head": "f1596b17e8409656284989f4005a59d13a404680bc0a4545e831a555cae6ae3f",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 19,
+        "files_checked": 16,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-heartbleed-cve2014",
+      "file": "cve-2014-0160-heartbleed.pcap",
+      "source": "CVE-2014-0160 OpenSSL Heartbleed",
+      "scenario": "OpenSSL Heartbleed TLS Session",
+      "format": "pcap",
+      "size_bytes": 22223,
+      "evidence_sha256": "28d84e46e16c98912be736eafb930931159539982428b261ec91a86fd6de1775",
+      "packets": 23,
+      "first_utc": "2014-04-08T16:11:26.684044Z",
+      "last_utc": "2014-04-08T16:11:34.237946Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 0,
+        "http": 0,
+        "ssl": 1
+      },
+      "http_objects_count": 0,
+      "http_objects": [],
+      "quarantine_encodings": [],
+      "alerts_count": 1,
+      "alert_types": [
+        "tls_anomaly"
+      ],
+      "attack_techniques": [],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "173.203.79.216",
+          "dst": "162.219.2.166:443",
+          "attack": [],
+          "frames_count": 23,
+          "reasons": [
+            "SNI kosong"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 1,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "19e35a4f46f8abda5f03aaa5598ac1d7551ebb092c6d6990ef3b01170b46aa5c"
+      },
+      "duration_sec": 0.522,
+      "pdf_pages": 6,
+      "custody_head": "5356fa696830b690cea844e21be5b805963c61571fbe2bc70b4b914caf3ee5df",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 19,
+        "files_checked": 16,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-tls13-keylog",
+      "file": "wireshark-tls13-rfc8446.pcap",
+      "source": "Wireshark RFC 8446 TLS 1.3",
+      "scenario": "TLS 1.3 + External SSLKEYLOGFILE Intake",
+      "format": "pcap",
+      "size_bytes": 4158,
+      "evidence_sha256": "e24aaedb2912f9ea371f8a1fbd360ccccc0154737aa5e422e206cd8bc0b783aa",
+      "packets": 13,
+      "first_utc": "2018-08-16T18:28:59.498106Z",
+      "last_utc": "2018-08-16T18:29:02.989544Z",
+      "has_keylog": true,
+      "keylog_source": "external",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 2,
+        "dns": 0,
+        "files": 0,
+        "http": 0,
+        "ssl": 2
+      },
+      "http_objects_count": 0,
+      "http_objects": [],
+      "quarantine_encodings": [],
+      "alerts_count": 1,
+      "alert_types": [
+        "tls_anomaly"
+      ],
+      "attack_techniques": [],
+      "alerts": [
+        {
+          "alert_id": "A-0001",
+          "type": "tls_anomaly",
+          "severity": "medium",
+          "score": 45,
+          "src": "10.9.0.1",
+          "dst": "10.9.0.2:443",
+          "attack": [],
+          "frames_count": 13,
+          "reasons": [
+            "SNI kosong"
+          ]
+        }
+      ],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "ok",
+        "verified": 1,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "9776b03ab0f016331d559cce6209f45e4e1d59b4b69aa6c66ada1d2d2540b944"
+      },
+      "duration_sec": 0.533,
+      "pdf_pages": 6,
+      "custody_head": "d0ff069e27a1e0b400fb872930824e8cb63079c3726d374d90f82cd116666d7c",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 22,
+        "files_checked": 18,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-wireshark-tls12-dsb",
+      "file": "wireshark-http-tls-keylog.pcapng",
+      "source": "Wireshark PCAPNG DSB Sample",
+      "scenario": "TLS 1.2 PCAPNG Embedded Decryption Secrets Block",
+      "format": "pcapng",
+      "size_bytes": 10260,
+      "evidence_sha256": "d6034147bd02a206cca5d335d11c1292e7ed44a42d58f342c05bbd31318f81d8",
+      "packets": 17,
+      "first_utc": "2018-11-17T14:31:23.420067Z",
+      "last_utc": "2018-11-17T14:31:23.425052Z",
+      "has_keylog": true,
+      "keylog_source": "pcapng_dsb",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 2,
+        "dns": 0,
+        "files": 0,
+        "http": 0,
+        "ssl": 2
+      },
+      "http_objects_count": 0,
+      "http_objects": [],
+      "quarantine_encodings": [],
+      "alerts_count": 0,
+      "alert_types": [],
+      "attack_techniques": [],
+      "alerts": [],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "Tidak ada alert.",
+        "verified": 0,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "0fe702b11fb7cf3dd229c0ad92bcf7a54dfdf4641cbfb436469f923f6e5e2d71"
+      },
+      "duration_sec": 0.405,
+      "pdf_pages": 5,
+      "custody_head": "4cba8bacb37b837ec60fd976264e5038e3813b275131268348167e2a15c4a8ca",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 19,
+        "files_checked": 16,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    },
+    {
+      "case_id": "bench-m57-patents",
+      "file": "m57-patents-http.pcap",
+      "source": "Digital Corpora M57-Patents",
+      "scenario": "Benign Windows Update Baseline (True Negative)",
+      "format": "pcap",
+      "size_bytes": 217734,
+      "evidence_sha256": "958b8d8d14d789eaa5b5e5d6b9cb042828bba336f0eaa4cfad003d570bfad894",
+      "packets": 227,
+      "first_utc": "2009-11-19T02:14:17.710021Z",
+      "last_utc": "2009-11-19T02:14:23.333249Z",
+      "has_keylog": false,
+      "keylog_source": "none",
+      "extractor_engine": "python-fallback",
+      "hosts_count": 2,
+      "zeek_counts": {
+        "conn": 1,
+        "dns": 0,
+        "files": 1,
+        "http": 6,
+        "ssl": 0
+      },
+      "http_objects_count": 1,
+      "http_objects": [
+        {
+          "zeek_uid": "COjI3ZeGStTFomPaNA",
+          "sha256": "43193538d092254266211b56d2c85092e69cb711dc1c4f017033685697777b76",
+          "filename": "windows6.0-kb971657-x86_d80725113915f67a2693bd66a9307243fa3f8e2c.psf",
+          "quarantine_file": "FsjohGIt3Yrp3nL07o.bin.quarantine",
+          "mime_type": "multipart/byteranges",
+          "size_bytes": 14576,
+          "uri": "/msdownload/update/software/secu/2009/07/windows6.0-kb971657-x86_d80725113915f67a2693bd66a9307243fa3f8e2c.psf",
+          "decrypted_tls": false,
+          "quarantine_encoding": "raw"
+        }
+      ],
+      "quarantine_encodings": [
+        "raw"
+      ],
+      "alerts_count": 0,
+      "alert_types": [],
+      "attack_techniques": [],
+      "alerts": [],
+      "agent": {
+        "mode": "off",
+        "requested_mode": "off",
+        "status": "Tidak ada alert.",
+        "verified": 0,
+        "rejected": 0,
+        "tool_calls": 1,
+        "truncated": false,
+        "trace_sha256": "c0727d28fcac80ab905cf55ad22ff5c7bc545eb74392996b087328925c83a651"
+      },
+      "duration_sec": 0.391,
+      "pdf_pages": 6,
+      "custody_head": "b0a3addea18ff7efc48af2b2d7b8f56e0a0294a301c3e659214c93e75566d0ac",
+      "verify_case": {
+        "status": "LULUS",
+        "entries": 20,
+        "files_checked": 17,
+        "problems": [],
+        "warnings": []
+      },
+      "verify_handoff": {
+        "ok": true,
+        "error": null
+      }
+    }
+  ]
+}
