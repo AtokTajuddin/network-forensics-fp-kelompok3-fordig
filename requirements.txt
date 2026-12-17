@@ -1,3 +1,8 @@
-# Dipakai Modul 5 (src/nfp/report/). Modul 2 dan `nfp verify` hanya butuh pustaka standar.
+# Dipakai Modul 5 (src/nfp/report/). Modul 1-4, Lapisan 5b, dan `nfp verify` hanya butuh pustaka standar Python 3.11+.
 jinja2==3.1.6
-reportlab==5.1.0
+reportlab>=4.4,<6
+
+# Opsional: konektor Azure Blob Storage (src/nfp/azure_client.py & Web Studio tab Azure).
+# Tanpa paket ini, seluruh pipeline lokal tetap berjalan penuh dan status Azure dilaporkan secara jujur.
+azure-storage-blob>=12.23
+azure-identity>=1.19

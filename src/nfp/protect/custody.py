@@ -24,6 +24,7 @@ class CustodyLog:
         self.path = self.case_dir / LOG_NAME
         self.evidence = []  # jalur absolut bukti asli
         self.head = GENESIS
+        self._closed = False
         if self.path.exists():
             self._resume()
         else:
@@ -41,6 +42,8 @@ class CustodyLog:
 
     def append(self, action, module, path=None, sha256=None, tool=None, detail=None):
         """Tambah satu baris di akhir log. Semua pencatatan lewat fungsi ini."""
+        if self._closed:
+            raise CustodyError(f"{self.case_dir} sudah ditutup, tidak dapat menambah entri")
         entry = {
             "ts_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "action": action,
@@ -85,4 +88,5 @@ class CustodyLog:
         for path in self.evidence:
             self.append("evidence_rechecked", "protect", path, sha256_file(path))
         self.append("case_closed", "protect")
+        self._closed = True
         return self.head

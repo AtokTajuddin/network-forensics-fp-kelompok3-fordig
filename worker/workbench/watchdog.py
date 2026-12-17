@@ -32,7 +32,7 @@ WARN_BEFORE_IDLE = min(5 * 60, IDLE_SEC / 4)
 # CPU minimal (detik) dalam satu interval poll agar proses dianggap sedang bekerja.
 CPU_BUSY_SEC = float(os.environ.get("WB_CPU_BUSY_SEC", "0.5"))
 SHELLS = {"bash", "sh", "dash", "script", "zsh"}
-CLK_TCK = os.sysconf("SC_CLK_TCK")
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 _stop_reason = None
 
@@ -160,7 +160,21 @@ def restore_state(st, name: str | None = None) -> str | None:
 
 # ---------- audit ----------
 
-def upload_sessions(st) -> int:
+def _session_still_running(sdir: Path) -> bool:
+    """True bila PID perekam sesi (meta.json) masih hidup di /proc."""
+    meta_file = sdir / "meta.json"
+    if not meta_file.is_file():
+        return False
+    try:
+        pid = json.loads(meta_file.read_text()).get("pid")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+    if type(pid) is not int or pid <= 0:
+        return False
+    return Path(f"/proc/{pid}").exists()
+
+
+def upload_sessions(st, *, only_completed: bool = False) -> int:
     if not c.SESS_DIR.exists():
         return 0
     chain_name = f"{c.WB_PREFIX}/audit/chain.jsonl"
@@ -170,6 +184,8 @@ def upload_sessions(st) -> int:
     done = 0
     for sdir in sorted(p for p in c.SESS_DIR.iterdir() if p.is_dir()):
         if (sdir / ".uploaded").exists():
+            continue
+        if only_completed and _session_still_running(sdir):
             continue
         files = sorted(f for f in sdir.iterdir() if f.is_file() and not f.name.startswith("."))
         if not files:
@@ -207,7 +223,7 @@ def upload_sessions(st) -> int:
     return done
 
 
-def finalize(reason: str):
+def finalize(reason: str, st=None):
     log(f"berhenti: {reason}")
     pids = shell_pids()
     if pids:
@@ -218,7 +234,7 @@ def finalize(reason: str):
             except ProcessLookupError:
                 pass
         time.sleep(3)
-    st = c.store("cases")
+    st = st or c.store("cases")
     for step, fn in (("audit", upload_sessions), ("state", snapshot_state)):
         try:
             fn(st)
@@ -231,10 +247,11 @@ def main() -> int:
     signal.signal(signal.SIGINT, on_sigterm)
     c.SESS_DIR.mkdir(parents=True, exist_ok=True)
     c.WORK.mkdir(parents=True, exist_ok=True)
+    st = c.store("cases")
     log(f"mulai: member={c.MEMBER} idle={IDLE_SEC / 60:g}m ttl={TTL_SEC / 3600:g}j "
-        f"store={c.store('cases').label} {c.image_info()}")
+        f"store={st.label} {c.image_info()}")
     try:
-        restored = restore_state(c.store("cases"))
+        restored = restore_state(st)
         log(f"state: restore {restored}" if restored else "state: belum ada snapshot")
     except Exception as exc:
         log(f"state: restore GAGAL {type(exc).__name__}: {exc}")
@@ -246,6 +263,10 @@ def main() -> int:
     warned_ttl = warned_idle = False
     while _stop_reason is None:
         now = time.time()
+        try:
+            upload_sessions(st, only_completed=True)
+        except Exception as exc:
+            log(f"audit berkala: GAGAL {type(exc).__name__}: {exc}")
         io_t = last_terminal_io()
         if io_t > ignore_io_until and io_t > last_active:
             last_active = io_t
@@ -257,7 +278,7 @@ def main() -> int:
         if now - last_active < IDLE_SEC - WARN_BEFORE_IDLE:
             warned_idle = False
         if now - start >= TTL_SEC:
-            finalize(f"batas waktu {TTL_SEC / 3600:g} jam")
+            finalize(f"batas waktu {TTL_SEC / 3600:g} jam", st=st)
             return 0
         if not warned_ttl and now - start >= TTL_SEC - WARN_BEFORE_TTL:
             broadcast(f"berhenti otomatis dalam {WARN_BEFORE_TTL / 60:g} menit (batas waktu "
@@ -265,7 +286,7 @@ def main() -> int:
             ignore_io_until = time.time() + 3
             warned_ttl = True
         if now - last_active >= IDLE_SEC:
-            finalize(f"idle {IDLE_SEC / 60:g} menit tanpa aktivitas terminal/CPU")
+            finalize(f"idle {IDLE_SEC / 60:g} menit tanpa aktivitas terminal/CPU", st=st)
             return 0
         if not warned_idle and now - last_active >= IDLE_SEC - WARN_BEFORE_IDLE:
             broadcast(f"tidak ada aktivitas; berhenti otomatis dalam {WARN_BEFORE_IDLE / 60:g} menit. "
@@ -277,7 +298,7 @@ def main() -> int:
             if _stop_reason:
                 break
             time.sleep(1)
-    finalize(_stop_reason)
+    finalize(_stop_reason, st=st)
     return 0
 
 

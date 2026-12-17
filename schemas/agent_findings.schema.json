@@ -46,7 +46,7 @@
           "required": ["basis", "elapsed_seconds"],
           "properties": {
             "basis": {"enum": ["connection", "sha256", "dns_resolution", "domain", "destination", "sequence"]},
-            "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}
+            "elapsed_seconds": {"type": "number", "minimum": 0, "maximum": 1800}
           }
         },
         "host_evidence": {
@@ -65,12 +65,54 @@
         "filter": {"type": "string", "pattern": "^frame\\.number in \\{[1-9][0-9]*\\}$"},
         "domain": {"type": "string"},
         "sha256": {"$ref": "#/$defs/sha"},
-        "reason": {"type": "string", "minLength": 1}
+        "reason": {"type": "string", "minLength": 1},
+        "mismatch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checks_failed", "candidate", "expected", "observed"],
+          "properties": {
+            "checks_failed": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "enum": [
+                  "endpoint_mismatch",
+                  "time_out_of_window",
+                  "packet_not_in_conn",
+                  "uid_not_in_alert",
+                  "frame_not_in_alert",
+                  "packet_missing",
+                  "conn_missing",
+                  "ip_mismatch",
+                  "domain_mismatch",
+                  "sha256_mismatch",
+                  "scope_mismatch",
+                  "no_matching_pair",
+                  "format_invalid",
+                  "data_error"
+                ]
+              }
+            },
+            "candidate": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "integer"]}
+            },
+            "expected": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "integer"]}
+            },
+            "observed": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "integer"]}
+            }
+          }
+        }
       },
       "dependentRequired": {"relation": ["previous_alert_id"]},
       "if": {"properties": {"verified": {"const": true}}},
       "then": {
         "required": ["alert_id", "start_utc", "src", "dst", "zeek_uid", "frame_number", "filter"],
+        "not": {"required": ["mismatch"]},
         "properties": {"citations": {"minItems": 5}}
       },
       "else": {

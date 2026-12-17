@@ -187,6 +187,33 @@ class ProtectTest(unittest.TestCase):
         self.assertIn("LULUS", out.getvalue())
         self.assertIn("GAGAL", out.getvalue())
 
+    def test_closed_custody_handle_refuses_append(self):
+        case = self.root / "kasus_closed_handle"
+        log = CustodyLog(case)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.close()
+        with self.assertRaises(CustodyError):
+            log.append("note", "protect", detail="setelah tutup")
+
+    def test_require_closed_rejects_missing_evidence_rechecked(self):
+        # Dua bukti: satu punya evidence_rechecked, satu tidak -> harus GAGAL saat require_closed=True
+        pcap2 = self.root / "bukti" / "keylog.log"
+        pcap2.write_text("CLIENT_RANDOM aa bb\n", encoding="utf-8")
+        case = self.root / "kasus_no_recheck"
+        log = CustodyLog(case)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_evidence(pcap2, detail="keylog")
+        # Hanya recheck bukti pertama, lalu tulis case_closed secara manual
+        log.append("evidence_rechecked", "protect", str(self.pcap.resolve()), sha256_file(self.pcap))
+        log.append("case_closed", "protect")
+
+        r_closed = verify_case(case, require_closed=True)
+        self.assertEqual(r_closed.status, "GAGAL")
+        self.assertTrue(any("evidence_rechecked" in p for p in r_closed.problems))
+        # Laporan sementara (require_closed=False) tetap dapat diperiksa
+        r_open = verify_case(case, require_closed=False)
+        self.assertEqual(r_open.status, "LULUS")
+
 
 if __name__ == "__main__":
     unittest.main()

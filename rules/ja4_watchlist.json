@@ -1,6 +1,14 @@
 [
-    {
-        "ja4": "t13d1516h2_8daaf6152771_02713d6af862",
-        "label": "contoh: Cobalt Strike C2 (sumber: threat intel)"
-    }
+  {
+    "ja4": "t12d070700_4776054a6845_027b5f3961a7",
+    "label": "Cobalt Strike / Java WinHTTP TLS 1.2 C2 beacon tanpa ALPN (sumber: FoxIO JA4DB / MalwareBazaar)"
+  },
+  {
+    "ja4": "t13i151000_8daaf6152771_e5627efa2ab1",
+    "label": "Direct-IP TLS 1.3 C2 client tanpa SNI dan ALPN (profil Sliver / Cobalt Strike; sumber: FoxIO JA4DB)"
+  },
+  {
+    "ja4": "t12i090500_2b729b4bf6f3_9e2b98013f53",
+    "label": "Direct-IP TLS 1.2 raw-socket C2 client tanpa SNI dan ALPN (profil Metasploit reverse_https; sumber: threat intel baseline)"
+  }
 ]

@@ -182,6 +182,165 @@ class ReportTest(unittest.TestCase):
         self.assertTrue((self.root / "luar" / "timeline.html").is_file())
         self.assertEqual(verify_case(self.case).status, "LULUS")
 
+    def test_unregistered_forged_agent_claims_are_blocked(self):
+        """Uji penerimaan review-m2-m5-arya.md #1: klaim tidak terdaftar/diubah tidak boleh tampil terverifikasi."""
+        (self.case / "agent_findings.json").unlink()
+        self.log.close()
+        # Drop agent_findings.json palsu pada kasus yang sudah ditutup
+        forged = {
+            "mode": "local",
+            "findings": [
+                {"tactic": "Exfiltration", "claim": "KLAIM-PALSU-TERSELIP", "verified": True, "citations": []}
+            ],
+        }
+        (self.case / "agent_findings.json").write_text(json.dumps(forged), encoding="utf-8")
+        case = load_case(self.case)
+        self.assertEqual(case.agent_findings, [])
+        self.assertIsNotNone(case.agent_handoff_error)
+        self.assertFalse(case.agent_handoff_verified)
+        self.assertNotIn("KLAIM-PALSU-TERSELIP", self.pdf())
+        self.assertNotIn("KLAIM-PALSU-TERSELIP", self.html())
+
+    def test_pdf_and_html_dynamic_agent_mode_and_fallback_attribution(self):
+        """Uji penerimaan review-m2-m5-arya.md #3: atribusi mode aktual & fallback di PDF/HTML."""
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+
+        cdir = make_case(self.root / "case_mode")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        # Fallback: requested_mode=api -> mode=off
+        run_triage(cdir, cdir, ai_mode="api", custody=log)
+
+        loaded = load_case(cdir)
+        self.assertTrue(loaded.agent_handoff_verified)
+        self.assertEqual(loaded.agent_mode, "off")
+        self.assertEqual(loaded.agent_requested_mode, "api")
+
+        out_mode = self.root / "out_mode"
+        out_mode.mkdir()
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_raw = write_pdf(loaded, out_mode).read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+        self.assertIn("Triase berbasis aturan luring (mode=off)", pdf_text)
+        self.assertIn("Fallback otomatis dari mode=api ke mode=off", pdf_text)
+        self.assertNotIn("Disusun model bahasa", pdf_text)
+
+        html_text = write_timeline(loaded, out_mode).read_text(encoding="utf-8")
+        self.assertIn("Sintesis kill-chain terverifikasi (Lapisan 5b)", html_text)
+        self.assertIn("Triase berbasis aturan luring (mode=off)", html_text)
+        self.assertIn("default-src 'none'", html_text)
+        self.assertNotIn(" src=", html_text)
+
+    def test_broken_custody_chain_rejects_minimal_fixture_agent_findings(self):
+        """Regression Major #9: custody.jsonl yang rantainya rusak wajib menolak agent_findings pada fixture minimal."""
+        log_path = self.case / "custody.jsonl"
+        lines = log_path.read_bytes().splitlines()
+        # Rusak baris pertama (evidence_registered) sementara baris agent_findings.json di bawah tetap ada
+        entry0 = json.loads(lines[0])
+        entry0["detail"] = "dipalsukan"
+        lines[0] = json.dumps(entry0, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        log_path.write_bytes(b"\n".join(lines) + b"\n")
+
+        loaded = load_case(self.case)
+        self.assertEqual(loaded.agent_findings, [])
+        self.assertFalse(loaded.agent_handoff_verified)
+        self.assertIsNotNone(loaded.agent_handoff_error)
+        self.assertIn("custody.jsonl rusak", loaded.agent_handoff_error)
+        self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.pdf())
+        self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.html())
+
+    def test_corporate_pdf_cover_kpi_quarantine_audit_and_zero_alert_rendering(self):
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+
+        cdir = make_case(self.root / "case_corp")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        run_triage(cdir, cdir, ai_mode="off", custody=log)
+
+        out_dir = self.root / "out_corp"
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_raw = write_pdf(load_case(cdir), out_dir).read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+        self.assertTrue(pdf_raw.startswith("%PDF"))
+        self.assertIn("TLP:AMBER", pdf_text)
+        self.assertIn("Integritas bukti: LULUS", pdf_text)
+        self.assertIn("Semua waktu dalam UTC kecuali diberi label WIB", pdf_text)
+        self.assertIn("Halaman 1 dari", pdf_text)
+        # Tabel audit klaim dikarantina menampilkan fakta penolakan A-04 tanpa membocorkan teks tak terverifikasi
+        self.assertIn("Audit Klaim Dikarantina", pdf_text)
+        self.assertIn("DITOLAK", pdf_text)
+        self.assertIn("packets.sqlite", pdf_text)
+
+        # Uji kasus 0 alert tetap merender PDF korporat valid
+        (self.case / "alerts.json").write_text("[]", encoding="utf-8")
+        (self.case / "agent_findings.json").unlink()
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            zero_raw = write_pdf(load_case(self.case), self.root / "out_zero").read_bytes().decode("latin-1")
+        self.assertTrue(zero_raw.startswith("%PDF"))
+        self.assertIn("NIHIL", zero_raw)
+        self.assertNotIn("Lapisan 5b", zero_raw)
+
+    def test_v3_google_sans_11_sections_mitre_matrix_and_defanged_iocs(self):
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+        from nfp.report import pdf as pdf_mod
+
+        self.assertEqual(pdf_mod.FONT_REG, "GoogleSans-Regular")
+        self.assertEqual(pdf_mod.FONT_BOLD, "GoogleSans-Bold")
+        self.assertEqual(pdf_mod.FONT_MONO, "GoogleSansCode-Regular")
+
+        cdir = make_case(self.root / "case_v3")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        run_triage(cdir, cdir, ai_mode="off", custody=log)
+
+        loaded = load_case(cdir)
+        self.assertTrue(loaded.traffic_stats.get("has_zeek"))
+        self.assertTrue(any("[.]" in i["value"] for i in loaded.defanged_iocs))
+
+        out_dir = self.root / "out_v3"
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_path = write_pdf(loaded, out_dir)
+            pdf_raw = pdf_path.read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+
+        # Google Sans ter-embed
+        self.assertIn("GoogleSans", pdf_raw)
+        self.assertIn("GoogleSansCode", pdf_raw)
+
+        # Seluruh 11 bagian utama + MITRE ATT&CK matrix + defanged IOC + Detection Engineering + tshark
+        import re
+
+        # Gabungkan fragmen literal PDF `(ATT) Tj (&) Tj (CK) Tj` dan baris ter-wrap `T*`
+        pdf_flat = re.sub(r"\)\s*Tj\s*\(", "", pdf_text)
+        pdf_flat = re.sub(r"\)\s*Tj\s+T\*\s*\(", " ", pdf_flat)
+        pdf_flat = re.sub(r"\s+", " ", pdf_flat)
+        for marker in (
+            "Kontrol Dokumen",
+            "Ringkasan Eksekutif & Matriks Tingkat Risiko",
+            "Matriks Penilaian Tingkat Risiko",
+            "Ruang Lingkup, Metodologi & Integritas Bukti",
+            "Siklus Serangan, Linimasa Insiden & Matriks MITRE ATT&CK",
+            "Matriks Taktik & Teknik MITRE ATT&CK",
+            "Profil Lalu Lintas Jaringan & Distribusi Protokol",
+            "Inventaris Host Terdampak & Artefak HTTP Terkarantina",
+            "Rincian Temuan Teknis, Packet Proof & Filter Reproduksi",
+            "Verifikasi tshark",
+            "Audit Triase AI & Transparansi Klaim Dikarantina (Lapisan 5b)",
+            "Rekomendasi Kontainmen, Remediasi & Detection Engineering",
+            "Lampiran A: Indicators of Compromise (IOC) Ter-defang",
+            "Lampiran B: Rantai Penguasaan Bukti (Chain of Custody RFC 3227)",
+            "Korelasi: sequence dengan A-01",
+            "T1105",
+            "[.]",
+        ):
+            self.assertIn(marker, pdf_flat, f"Missing expected V3 PDF marker: {marker}")
+
 
 if __name__ == "__main__":
     unittest.main()
