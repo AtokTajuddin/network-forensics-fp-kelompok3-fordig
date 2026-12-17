@@ -1,144 +1,171 @@
-"""Uji unit ekstraksi aman malware (magic byte sniffing & karantina XOR-0x5A fallback)."""
-import hashlib
+"""Uji Modul 3 (Extract) yang tidak butuh Zeek: pemetaan zeek_uid, profil host, skema packets.sqlite.
+
+Bagian yang memanggil tshark dilewati bila tshark tidak terpasang. Uji penuh dengan Zeek ada di
+tests/integration/test_collect_extract.py.
+Bash : PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_extract.py" -v
+"""
 import json
-import struct
+import shutil
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
-from unittest import mock
 
-from nfp.detect import run_detectors
-from nfp.extract.py_pcap import _sniff_magic_mime, _write_quarantine_file, extract_python
+import pcapgen
 
-
-def _checksum(data: bytes) -> int:
-    if len(data) % 2:
-        data += b"\x00"
-    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
-    while s >> 16:
-        s = (s & 0xFFFF) + (s >> 16)
-    return (~s) & 0xFFFF
+from nfp.agent.evidence import Evidence
+from nfp.extract.common import AGG, SEP, epoch_ns, iso_ns, iter_rows, ns_utc, zeek_ns
+from nfp.extract.hosts import build_hosts, is_external, is_internal
+from nfp.extract.packets import FIELDS, assign_uids, parse_rows, write_db
 
 
-def _eth_ipv4_tcp(src_ip: str, dst_ip: str, sp: int, dp: int, payload: bytes, *, flags: int = 0x18, seq: int = 1, ack: int = 1) -> bytes:
-    eth = b"\x11\x22\x33\x44\x55\x66\xaa\xbb\xcc\xdd\xee\x01\x08\x00"
-    sb = bytes(int(x) for x in src_ip.split("."))
-    db = bytes(int(x) for x in dst_ip.split("."))
-    tcp_hdr = struct.pack("!HHIIHHHH", sp, dp, seq, ack, (5 << 12) | flags, 65535, 0, 0)
-    ip_wo = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_hdr) + len(payload), 1, 0, 64, 6, 0, sb, db)
-    ip_hdr = ip_wo[:10] + struct.pack("!H", _checksum(ip_wo)) + ip_wo[12:]
-    return eth + ip_hdr + tcp_hdr + payload
+def row(n, t, src, dst, sport=None, dport=None, proto=None, **extra):
+    ns = (pcapgen.START + t) * 10**9
+    base = {
+        "frame_number": n, "ts_ns": ns, "ts_utc": ns_utc(ns), "ts_epoch": ns / 1e9, "length": 60,
+        "src_mac": None, "src_ip": src, "dst_ip": dst, "src_port": sport, "dst_port": dport, "proto": proto,
+        "tcp_stream": None, "zeek_uid": None, "protocols": None, "app_proto": None, "decrypted": 0,
+        "nbns_name": None, "kerberos_client": None, "dhcp_hostname": None, "dns_query": None,
+        "http_method": None, "http_host": None, "http_uri": None, "http_user_agent": None, "tls_sni": None,
+    }
+    base.update(extra)
+    return base
 
 
-def _write_pcap(path: Path, packets: list[tuple[float, bytes]]) -> Path:
-    with path.open("wb") as fh:
-        fh.write(b"\xd4\xc3\xb2\xa1" + struct.pack("<HHIIII", 2, 4, 0, 0, 65535, 1))
-        for ts, raw in packets:
-            sec = int(ts)
-            usec = int(round((ts - sec) * 1_000_000))
-            fh.write(struct.pack("<IIII", sec, usec, len(raw), len(raw)))
-            fh.write(raw)
-    return path
+def conn(uid, t, a, ap, b, bp, proto="tcp", duration=1.0):
+    # ts berupa detik epoch (float), sama dengan keluaran Zeek
+    return {"uid": uid, "ts": pcapgen.START + t + 0.0, "id.orig_h": a, "id.orig_p": ap,
+            "id.resp_h": b, "id.resp_p": bp, "proto": proto, "duration": duration}
 
 
-class MalwareSafeExtractTest(unittest.TestCase):
+class TimeTest(unittest.TestCase):
+    def test_conversions_keep_microseconds(self):
+        self.assertEqual(epoch_ns("1793329200.123456789"), 1793329200123456789)
+        self.assertEqual(epoch_ns("1793329200.5"), 1793329200500000000)
+        self.assertEqual(ns_utc(1793329200123456789), "2026-10-30T03:00:00.123456Z")
+        self.assertEqual(iso_ns("2026-10-30T03:00:00.123456Z"), 1793329200123456000)
+        # ts Zeek: epoch (bawaan, dipakai Detect) maupun ISO; tanpa galat pembulatan float
+        self.assertEqual(zeek_ns(1793329200.123456), 1793329200123456000)
+        self.assertEqual(zeek_ns(1793329200), 1793329200000000000)
+        self.assertEqual(zeek_ns("2026-10-30T03:00:00.123456Z"), 1793329200123456000)
+
+    def test_iter_rows_does_not_split_on_aggregator(self):
+        # str.splitlines() memotong di \x1e; iter_rows harus tetap satu baris.
+        out = f"4{SEP}a{AGG}b{SEP}\n5{SEP}{SEP}\n"
+        rows = list(iter_rows(out, ["frame.number", "x", "y"], ["frame.number", "x"]))
+        self.assertEqual(rows, [{"frame.number": ["4"], "x": ["a", "b"]}, {"frame.number": ["5"], "x": []}])
+
+
+class AssignUidTest(unittest.TestCase):
+    def test_tuple_time_and_stream(self):
+        conns = [
+            conn("C1", 1, "10.0.0.23", 49200, "203.0.113.10", 80, duration=0.5),
+            conn("C2", 10, "10.0.0.23", 49200, "203.0.113.10", 80),  # port dipakai ulang
+            conn("D1", 2, "10.0.0.23", 53001, "10.0.0.1", 53, proto="udp", duration=0.1),
+            conn("I1", 3, "10.0.0.23", 8, "198.51.100.7", 0, proto="icmp"),
+        ]
+        rows = [
+            row(1, 1, "10.0.0.23", "203.0.113.10", 49200, 80, "tcp", tcp_stream=0),
+            row(2, 1, "203.0.113.10", "10.0.0.23", 80, 49200, "tcp", tcp_stream=0),  # arah balik
+            row(3, 5, "10.0.0.23", "203.0.113.10", 49200, 80, "tcp", tcp_stream=0),  # ACK penutup di luar duration
+            row(4, 10, "10.0.0.23", "203.0.113.10", 49200, 80, "tcp", tcp_stream=1),
+            row(5, 2, "10.0.0.1", "10.0.0.23", 53, 53001, "udp"),
+            row(6, 3, "10.0.0.23", "198.51.100.7", 8, 0, "icmp"),
+            row(7, 0, "10.0.0.23", "203.0.113.10", 49200, 80, "tcp", tcp_stream=9),  # sebelum koneksi mana pun
+            row(8, 4, None, None),  # ARP
+        ]
+        assign_uids(rows, conns)
+        self.assertEqual([r["zeek_uid"] for r in rows], ["C1", "C1", "C1", "C2", "D1", "I1", None, None])
+
+
+class HostsTest(unittest.TestCase):
+    def test_internal_ranges(self):
+        self.assertTrue(is_internal("10.1.2.3"))
+        self.assertTrue(is_internal("fe80::1"))
+        self.assertFalse(is_internal("203.0.113.10"))  # TEST-NET bukan LAN walau is_private di Python
+        self.assertTrue(is_external("203.0.113.10"))
+        self.assertFalse(is_external("0.0.0.0"))
+        self.assertFalse(is_external("255.255.255.255"))
+
+    def test_profile_with_source_frames(self):
+        c, g = "10.0.0.23", "10.0.0.1"
+        rows = [
+            row(1, 0, "0.0.0.0", "255.255.255.255", 68, 67, "udp", src_mac="00:11:22:33:44:55",
+                dhcp_hostname="DHCP-NAMA"),
+            row(2, 1, c, "10.0.0.255", 137, 137, "udp", src_mac="00:11:22:33:44:55", nbns_name="DESKTOP-NFP01"),
+            row(3, 2, c, "10.0.0.5", 50001, 88, "udp", src_mac="00:11:22:33:44:55", kerberos_client="DESKTOP-NFP01$"),
+            row(4, 3, c, "10.0.0.5", 50002, 88, "udp", src_mac="00:11:22:33:44:55", kerberos_client="alice"),
+            row(5, 4, g, c, 53, 53001, "udp", src_mac="00:11:22:33:44:01"),
+            row(6, 5, "203.0.113.10", c, 80, 49200, "tcp", src_mac="00:11:22:33:44:01"),
+            row(7, 6, c, "203.0.113.10", 49200, 80, "tcp", src_mac="00:11:22:33:44:55", http_user_agent="UA-TLS"),
+            row(8, 7, "10.0.0.50", "203.0.113.10", 1234, 80, "tcp", src_mac="00:11:22:33:44:50"),
+        ]
+        zeek = {"http": [{"id.orig_h": c, "user_agent": "Mozilla/5.0 (Windows NT 10.0)"}],
+                "dhcp": [{"host_name": "LAPTOP-50", "assigned_addr": "10.0.0.50", "mac": "00:11:22:33:44:50"}],
+                "kerberos": []}
+        hosts = {h["ip"]: h for h in build_hosts(rows, zeek)}
+        self.assertEqual(sorted(hosts), ["10.0.0.1", "10.0.0.23", "10.0.0.50"])  # tanpa IP publik / 0.0.0.0
+        h = hosts[c]
+        self.assertEqual((h["hostname"], h["hostname_source"], h["username"]), ("DESKTOP-NFP01", "nbns", "alice"))
+        self.assertEqual(h["profile_frames"], {"mac": 2, "hostname": 2, "username": 4})
+        self.assertEqual(h["user_agents"], ["Mozilla/5.0 (Windows NT 10.0)", "UA-TLS"])
+        self.assertEqual(h["role"], "klien Windows")
+        self.assertEqual(hosts[g]["role"], "gateway, server DNS")
+        self.assertEqual((hosts["10.0.0.50"]["hostname"], hosts["10.0.0.50"]["hostname_source"]),
+                         ("LAPTOP-50", "dhcp"))
+        self.assertNotIn("hostname", hosts["10.0.0.50"]["profile_frames"])  # DHCP tidak dari frame host itu
+
+    def test_machine_account_as_hostname_fallback(self):
+        rows = [row(1, 0, "10.0.0.9", "10.0.0.5", 50001, 88, "udp", kerberos_client="SRV-01$")]
+        (h,) = build_hosts(rows, {})
+        self.assertEqual((h["hostname"], h["hostname_source"], h["username"]), ("SRV-01", "kerberos", None))
+
+
+class PacketsDbTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        self.case = Path(tmp.name)
 
-    def test_sniff_magic_mime_detects_pe_elf_pdf_zip(self):
-        self.assertEqual(_sniff_magic_mime(b"MZ" + b"\x90" * 100), "application/x-dosexec")
-        self.assertEqual(_sniff_magic_mime(b"MZ" + b"\x00" * 10), "")  # terlalu pendek (<64 B)
-        self.assertEqual(_sniff_magic_mime(b"\x7fELF\x02\x01\x01\x00"), "application/x-executable")
-        self.assertEqual(_sniff_magic_mime(b"%PDF-1.7\n"), "application/pdf")
-        self.assertEqual(_sniff_magic_mime(b"PK\x03\x04rest"), "application/zip")
-        self.assertEqual(_sniff_magic_mime(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64), "")
+    def test_schema_readable_by_agent(self):
+        rows = [row(1, 0, "10.0.0.23", "203.0.113.10", 49200, 80, "tcp", tcp_stream=0, zeek_uid="C1",
+                    src_mac="00:11:22:33:44:55", nbns_name="DESKTOP-NFP01"),
+                row(2, 1, None, None)]
+        write_db(rows, self.case / "packets.sqlite", {"pcap_sha256": "x"})
+        self.assertFalse((self.case / "packets.sqlite.tmp").exists())
+        self.assertFalse(list(self.case.glob("*-journal")))
+        packets = list(Evidence(self.case).packets(numbers=[1, 2]))
+        self.assertEqual(packets[0]["zeek_uid"], "C1")
+        self.assertEqual(packets[0]["tcp_stream"], 0)
+        self.assertEqual(packets[0]["nbns_name"], "DESKTOP-NFP01")
+        self.assertIsNone(packets[1]["src_ip"])
+        with closing(sqlite3.connect(self.case / "packets.sqlite")) as db:
+            self.assertEqual(dict(db.execute("SELECT key, value FROM meta")), {"pcap_sha256": "x"})
 
-    def test_masqueraded_pe_as_png_sniffs_dosexec_and_falls_back_to_xor_quarantine_on_av_block(self):
-        pe_payload = b"MZ\x90\x00" + (b"\x41\x42\x43\x44" * 30)
-        expected_sha = hashlib.sha256(pe_payload).hexdigest()
 
-        req = (
-            b"GET /assets/logo.png HTTP/1.1\r\n"
-            b"Host: cdn.malicious.example\r\n"
-            b"User-Agent: Mozilla/5.0 Chrome/120.0\r\n\r\n"
-        )
-        resp = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: image/png\r\n"
-            + f"Content-Length: {len(pe_payload)}\r\n\r\n".encode()
-            + pe_payload
-        )
-        t0 = 1700005000.0
-        pcap = _write_pcap(
-            self.root / "exe_as_png.pcap",
-            [
-                (t0, _eth_ipv4_tcp("10.10.0.5", "198.51.100.80", 51000, 80, b"", flags=0x02, seq=10, ack=0)),
-                (t0 + 0.01, _eth_ipv4_tcp("198.51.100.80", "10.10.0.5", 80, 51000, b"", flags=0x12, seq=20, ack=11)),
-                (t0 + 0.02, _eth_ipv4_tcp("10.10.0.5", "198.51.100.80", 51000, 80, req, flags=0x18, seq=11, ack=21)),
-                (t0 + 0.05, _eth_ipv4_tcp("198.51.100.80", "10.10.0.5", 80, 51000, resp, flags=0x18, seq=21, ack=11 + len(req))),
-            ],
-        )
+@unittest.skipUnless(shutil.which("tshark"), "tshark tidak terpasang")
+class TsharkParseTest(unittest.TestCase):
+    def test_synthetic_capture(self):
+        from nfp.extract.common import run, tshark_cmd
 
-        # Simulasikan blokir OS/AV (Windows Defender Errno 22) hanya saat menulis byte mentah MZ
-        orig_write_bytes = Path.write_bytes
-
-        def fake_write_bytes(path_self: Path, data: bytes):
-            if path_self.name.endswith(".bin.quarantine") and data.startswith(b"MZ"):
-                raise OSError(22, "Invalid argument (blocked by AV)")
-            return orig_write_bytes(path_self, data)
-
-        case_dir = self.root / "case_exe_png"
-        with mock.patch.object(Path, "write_bytes", fake_write_bytes):
-            extract_python(pcap, case_dir)
-
-        # 1. Verifikasi http_objects/index.json menjaga SHA-256 & ukuran mentah + menandai xor-0x5a + sniff MIME
-        objs = json.loads((case_dir / "http_objects" / "index.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(objs), 1)
-        obj = objs[0]
-        self.assertEqual(obj["sha256"], expected_sha)
-        self.assertEqual(obj["size_bytes"], len(pe_payload))
-        self.assertEqual(obj["mime_type"], "application/x-dosexec")
-        self.assertEqual(obj["http_mime_type"], "image/png")
-        self.assertEqual(obj["quarantine_encoding"], "xor-0x5a")
-
-        # 2. Verifikasi berkas karantina di disk berformat NFPQ + XOR 0x5A (reversible, aman dari eksekusi/AV)
-        qbytes = (case_dir / "http_objects" / obj["quarantine_file"]).read_bytes()
-        self.assertTrue(qbytes.startswith(b"NFPQ"))
-        recovered = bytes(b ^ 0x5A for b in qbytes[4:])
-        self.assertEqual(recovered, pe_payload)
-
-        # 3. Verifikasi files.log merekam application/x-dosexec & Modul 4 langsung mendeteksi executable_download!
-        files_rows = [json.loads(ln) for ln in (case_dir / "zeek" / "files.log").read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(files_rows[0]["mime_type"], "application/x-dosexec")
-        self.assertEqual(files_rows[0]["http_mime_type"], "image/png")
-
-        alerts = run_detectors(case_dir)
-        self.assertTrue(any(a["type"] == "executable_download" for a in alerts), alerts)
-
-    def test_write_quarantine_file_raw_when_allowed_and_fallback_on_oserror(self):
-        target = self.root / "safe.bin.quarantine"
-        enc = _write_quarantine_file(target, b"hello-safe-bytes")
-        self.assertEqual(enc, "raw")
-        self.assertEqual(target.read_bytes(), b"hello-safe-bytes")
-
-        # Simulasikan OS/AV memblokir penulisan skrip non-MZ -> wajib fallback ke NFPQ XOR-0x5A
-        blocked_target = self.root / "script.bin.quarantine"
-        script_body = b"powershell -enc AAAABBBB"
-        orig_write = Path.write_bytes
-
-        def block_raw(path_self: Path, data: bytes):
-            if path_self == blocked_target and not data.startswith(b"NFPQ"):
-                raise OSError(22, "Blocked by AV")
-            return orig_write(path_self, data)
-
-        with mock.patch.object(Path, "write_bytes", block_raw):
-            enc2 = _write_quarantine_file(blocked_target, script_body)
-        self.assertEqual(enc2, "xor-0x5a")
-        raw_q = blocked_target.read_bytes()
-        self.assertTrue(raw_q.startswith(b"NFPQ"))
-        self.assertEqual(bytes(b ^ 0x5A for b in raw_q[4:]), script_body)
+        with tempfile.TemporaryDirectory() as tmp:
+            pcap = pcapgen.write_pcap(Path(tmp) / "contoh.pcap")
+            cmd, used = tshark_cmd(shutil.which("tshark"), pcap, FIELDS)
+            rows = parse_rows(run(cmd, "tshark").stdout, used)
+        self.assertEqual(len(rows), pcapgen.PACKET_COUNT)
+        by = {r["frame_number"]: r for r in rows}
+        self.assertIsNone(by[1]["src_ip"])  # ARP
+        self.assertEqual(by[2]["dhcp_hostname"], pcapgen.HOSTNAME)
+        self.assertEqual(by[4]["nbns_name"], pcapgen.HOSTNAME)
+        self.assertEqual(by[5]["kerberos_client"], pcapgen.USERNAME)
+        self.assertEqual(by[6]["dns_query"], pcapgen.HTTP_HOST)
+        self.assertEqual((by[11]["http_method"], by[11]["http_uri"], by[11]["http_user_agent"]),
+                         ("GET", pcapgen.HTTP_URI, pcapgen.USER_AGENT))
+        self.assertEqual(by[21]["tls_sni"], pcapgen.TLS_SNI)
+        self.assertEqual((by[22]["proto"], by[22]["src_port"], by[22]["dst_port"]), ("icmp", 8, 0))
+        self.assertEqual(by[8]["ts_utc"], "2026-10-30T03:00:02.100000Z")
+        json.dumps(rows)  # semua nilai bisa diserialisasi
 
 
 if __name__ == "__main__":

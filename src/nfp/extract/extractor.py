@@ -48,8 +48,7 @@ LAN_NETS = (
 )
 
 
-class ExtractError(Exception):
-    """Kegagalan ekstraksi artefak dari berkas capture."""
+from nfp.extract.common import ExtractError
 
 
 def _is_lan(ip: str) -> bool:

@@ -365,6 +365,8 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 | `agent_findings.json` | Lapisan 5b (Verifier) | Modul 5 (Report) | Narasi kill-chain ATT&CK dengan sitasi terverifikasi serta diagnostik `mismatch` klaim dikarantina |
 | `timeline.html`, `report.pdf` | Modul 5 (Report) | Analis | Dasbor linimasa UTC luring dengan filter Wireshark siap salin dan laporan PDF forensik 11 bagian |
 
+Panduan teknis per modul tersedia di [Panduan Modul 1 & 3 (Collect & Extract)](./docs/m1-m3-collect-extract.md) dan [Panduan Lapisan 5b (Triase & Citation Verifier)](./docs/l5b-triage-agent.md).
+
 ## Perangkat dan Lingkungan Pengembangan
 
 - Python 3.11+ sebagai bahasa orkestrasi, ekstraksi fallback & karantina XOR `NFPQ`, detektor aturan, verifikator sitasi, web server lokal + WebSocket PTY bridge, dan pembuat laporan (`Jinja2`, `ReportLab`, `sqlite3`, `hashlib`).
@@ -409,11 +411,14 @@ network-forensics-fp-kelompok3-fordig/
   scripts/
     build_final_report_pdf.py # Skrip pembangkit Laporan Akhir Proyek (25 halaman, format akademik ITS)
     export_static_site.py     # Ekspor bundel pratinjau statis GitHub Pages tersanitasi (dist-pages/)
+    make_sample_pcap.py       # Rekaman sintetis (DHCP, NBNS, Kerberos, DNS, HTTP, HTTPS + key log/DSB) untuk uji
     demo_agent.py             # Pembangkit artefak sintetis 5b tanpa PCAP atau layanan eksternal
     build_proposal_pdf.py     # Skrip pembangkit PDF rencana proyek akhir
   docs/
     Laporan Akhir Proyek Network Forensics Pipeline Kelompok 3.pdf  # Laporan Akhir Proyek (25 halaman)
     Rencana Proyek Akhir Network Forensics Pipeline.pdf             # Dokumen perencanaan awal
+    m1-m3-collect-extract.md  # Panduan Modul 1 (Collect) dan Modul 3 (Extract)
+    l5b-triage-agent.md       # Panduan Lapisan 5b (Triase dan Citation Verifier)
     benchmarks/             # Data hasil pengujian terverifikasi 12 dataset PCAP publik (JSON)
     assets/                 # Lambang dan logo resmi ITS (lambang-its.png, logo-its.png, logo-its-banner.png)
       logos/                #   12 logo merek resmi luring (Azure, Wireshark, Zeek, Ollama, Qwen, Python, SQLite, Docker, GH Actions, MITRE ATT&CK, STIX, ITS)

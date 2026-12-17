@@ -1,9 +1,11 @@
-"""Antarmuka baris perintah: nfp run, detect, verify, report, triage, ask, dan web."""
+"""Antarmuka baris perintah: nfp run, collect, extract, detect, verify, report, triage, ask, web, dan azure."""
 import argparse
 import sys
 from pathlib import Path
 
 from nfp.agent.cli import register_commands
+from nfp.collect.cli import register_commands as register_collect
+from nfp.extract.cli import register_commands as register_extract
 from nfp.protect import CustodyError, CustodyLog, verify_case
 
 
@@ -183,7 +185,10 @@ def main(argv=None):
     run_p.add_argument("--no-close", action="store_true", help="biarkan custody.jsonl tetap terbuka setelah selesai")
     run_p.set_defaults(func=cmd_run)
 
-    det_p = sub.add_parser("detect", help="jalankan 4 detektor Modul 4 pada direktori kasus")
+    register_collect(sub)
+    register_extract(sub)
+
+    det_p = sub.add_parser("detect", help="jalankan detektor Modul 4 pada direktori kasus")
     det_p.add_argument("--case", required=True, type=Path, help="direktori kasus")
     det_p.add_argument("--config", type=Path, help="berkas konfigurasi detectors.json")
     det_p.add_argument("--watchlist", type=Path, help="berkas ja4_watchlist.json")

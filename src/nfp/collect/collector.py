@@ -42,8 +42,7 @@ KEYLOG_PREFIXES = (
 )
 
 
-class CollectError(Exception):
-    """Berkas bukti atau keylog tidak valid, tidak dapat dibaca, atau rusak."""
+from nfp.collect.collect import CollectError
 
 
 def _iso_utc_micro(ts: float) -> str:
