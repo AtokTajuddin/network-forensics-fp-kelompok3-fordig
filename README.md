@@ -4,18 +4,38 @@
 
 # Network Forensics Pipeline
 
-Pipeline forensik jaringan luring dan hibrida cloud untuk mengolah rekaman lalu lintas paket `.pcap` dan `.pcapng` (beserta TLS key log opsional) menjadi linimasa serangan UTC, profil host terdampak, artefak Proof-Carrying STIX 2.1, dan laporan PDF korporat yang tertaut hingga nomor paket. Proyek ini dikerjakan oleh Kelompok 3 sebagai Proyek Akhir (Proyek 5) mata kuliah Digital Forensics (`ET234712`), Program Studi Sarjana Teknologi Informasi, FTEIC, Institut Teknologi Sepuluh Nopember.
+Pipeline forensik jaringan luring dan hibrida cloud untuk mengolah rekaman lalu lintas paket `.pcap` dan `.pcapng` (beserta TLS key log opsional) menjadi linimasa serangan UTC, profil host terdampak, artefak Proof-Carrying STIX 2.1, dan laporan PDF DFIR korporat 11 bagian (tipografi Google Sans) yang tertaut hingga nomor paket. Proyek ini dikerjakan oleh Kelompok 3 sebagai Proyek Akhir (Proyek 5) mata kuliah Digital Forensics (`ET234712`), Program Studi Sarjana Teknologi Informasi, FTEIC, Institut Teknologi Sepuluh Nopember.
 
-Dokumen perencanaan lengkap tersedia pada [Rencana Proyek Akhir Network Forensics Pipeline.pdf](./docs/Rencana%20Proyek%20Akhir%20Network%20Forensics%20Pipeline.pdf).
+- **Pratinjau Web Studio Online (GitHub Pages):** [https://aryarefman.github.io/network-forensics-studio/](https://aryarefman.github.io/network-forensics-studio/) (mode pratinjau statis read-only berisi 7 kasus terverifikasi, log terminal Azure tersanitasi, dan berkas `report.pdf` Google Sans serta `timeline.html` siap buka; jalankan `python -m nfp web` di perangkat lokal untuk analisis PCAP baru, inferensi Ollama lokal, dan koneksi live Azure).
+- **Dokumen Perencanaan:** [Rencana Proyek Akhir Network Forensics Pipeline.pdf](./docs/Rencana%20Proyek%20Akhir%20Network%20Forensics%20Pipeline.pdf).
 
-## Arsitektur Sistem & Peran Hibrida (Azure Cloud vs Web Studio Lokal)
+## Ekosistem Teknologi & Standar Forensik
 
-Arsitektur proyek memisahkan secara tegas **lapisan inti deterministik (Zona A)** dari **lapisan agen triase AI opsional (Zona B)**, serta membagi peran komputasi antara **Azure Cloud** dan **Web Studio + Ollama Lokal**:
+Seluruh ikon merek di bawah ini disimpan lokal secara luring pada `./docs/assets/logos/` dan `src/nfp/web/static/logos/` tanpa ketergantungan CDN eksternal:
+
+| Logo | Teknologi / Standar | Peran pada Pipeline |
+|---|---|---|
+| <img src="./docs/assets/logos/its.png" height="22" alt="Institut Teknologi Sepuluh Nopember"> | **FTEIC ITS (Kelompok 3)** | Identitas institusional pada sampul laporan DFIR `report.pdf` dan tajuk Web Studio |
+| <img src="./docs/assets/logos/azure.svg" height="22" alt="Microsoft Azure"> | **Microsoft Azure** | Brankas bukti WORM 20 hari (`stnfpkel3ev1212`), Event Grid, Container Apps Job `job-nfp`, Workbench ACI `wb-*`, dan telemetri live ARM |
+| <img src="./docs/assets/logos/wireshark.svg" height="22" alt="Wireshark"> | **Wireshark / `tshark`** | Dekripsi TLS via `SSLKEYLOGFILE`, ekspor objek HTTP, pembuatan indeks `packets.sqlite`, dan filter verifikasi paket |
+| <img src="./docs/assets/logos/zeek.png" height="22" alt="Zeek"> | **Zeek + JA4** | Ekstraksi log protokol JSON (`conn`, `dns`, `http`, `ssl`, `files`) dan sidik jari TLS JA4 di worker cloud & lokal |
+| <img src="./docs/assets/logos/ollama.svg" height="22" alt="Ollama"> | **Ollama (Loopback)** | Runtime inferensi lokal privat (`127.0.0.1:11434`) untuk Lapisan 5b tanpa mengirim bukti ke API cloud eksternal |
+| <img src="./docs/assets/logos/qwen.svg" height="22" alt="Qwen"> | **Qwen 2.5 (`7b` / `1.5b`)** | Model lokal pilihan kandidat sitasi Lapisan 5b dengan fallback otomatis ke mode aturan luring (`off`) |
+| <img src="./docs/assets/logos/python.svg" height="22" alt="Python"> | **Python 3.11+** | Orkestrasi CLI & pipeline, ekstraktor streaming `python-fallback`, detektor aturan, Citation Verifier, ReportLab PDF, dan Web Studio |
+| <img src="./docs/assets/logos/sqlite.svg" height="22" alt="SQLite"> | **SQLite (Read-Only)** | Indeks paket 12 kolom (`packets.sqlite`) dibuka dengan `mode=ro&immutable=1` untuk korelasi `frame.number` dan `zeek_uid` |
+| <img src="./docs/assets/logos/docker.svg" height="22" alt="Docker"> | **Docker / GHCR** | Container image worker Debian slim (`ghcr.io/atoktajuddin/nfp`) dan workbench audit `wb-*` yang identik lintas lingkungan |
+| <img src="./docs/assets/logos/githubactions.svg" height="22" alt="GitHub Actions"> | **GitHub Actions (OIDC)** | Validasi skema `rules/`, build + smoke test image worker/workbench, dan deploy otomatis ke Azure lewat PR ter-approve |
+| <img src="./docs/assets/logos/mitre-attack.svg" height="22" alt="MITRE ATT&CK"> | **MITRE ATT&CK** | Pemetaan taktik dan teknik (`T1071.001`, `T1059.001`, `T1105`, `T1036`, `T1071.004`, `T1041`) pada alert, kill-chain, dan matriks laporan |
+| <img src="./docs/assets/logos/stix.svg" height="22" alt="OASIS STIX 2.1"> | **OASIS STIX 2.1 + RFC 3161** | Ekspor intelijen ancaman Proof-Carrying (`x_nfp_evidence.digest`, `frame_sha256`) dan stempel waktu kriptografis `.tsr` |
+
+## Arsitektur Sistem, Peran Hibrida & Mode Ganda (Web | Terminal Azure)
+
+Arsitektur proyek memisahkan secara tegas **lapisan inti deterministik (Zona A)** dari **lapisan agen triase AI opsional (Zona B)**, serta membagi peran komputasi antara **Azure Cloud** (`job-nfp` + `wb-*`) dan **Web Studio + Ollama Lokal**:
 
 | Lingkungan | Komponen Utama | Peran Forensik |
 |---|---|---|
-| **Azure Cloud** (`stnfpkel3ev1212`, Subscription `efcd4c84-c375-46a9-8f97-83aaa0376f84`, `rg-nfp-app` & `rg-nfp-evidence`) | Blob `evidence` (WORM 20 hari), Event Grid, Queue `nfp-jobs`, Container Apps Job `job-nfp` (Zeek+JA4, `tshark`, STIX 2.1, RFC 3161 TSA), Blob `cases`, Workbench `wb-*` | Brankas bukti immutable 20 hari, pemrosesan otomatis berskala nol (scale-to-zero) di cloud, arsip hasil tim, dan terminal audit `wb` |
-| **Web Studio Lokal** (`python -m nfp web`) + **Ollama Lokal** (`127.0.0.1:11434`) | Kanvas alur node interaktif, linimasa UTC, asisten pop-up `Tanya AI Forensik`, konektor Azure DPAPI, `qwen2.5:7b` / `qwen2.5:1.5b` | Investigasi visual luring tanpa ketergantungan internet, eksekusi pipeline cepat pada laptop analis, inferensi AI privat tanpa biaya API cloud eksternal dan tanpa mengirim artefak bukti keluar perangkat analis |
+| **Azure Cloud** (`stnfpkel3ev1212`, Subscription `efcd4c84-c375-46a9-8f97-83aaa0376f84`, `rg-nfp-app` & `rg-nfp-evidence`) | Blob `evidence` (WORM 20 hari, Indonesia Central), Event Grid, Queue `nfp-jobs`, Container Apps Job `job-nfp` (East Asia, Zeek+JA4, `tshark`, STIX 2.1, RFC 3161 TSA), Blob `cases`, Workbench ACI on-demand `wb-arya`/`wb-atha`/`wb-nisrina`/`wb-oscar` | Brankas bukti immutable 20 hari, pemrosesan otomatis scale-to-zero di cloud (`job-nfp`), terminal investigasi dan audit sesi `wb-*`, serta arsip hasil tim (`run.log`, `.stix.json`, `.tsr`) |
+| **Web Studio Lokal V3** (`python -m nfp web`) + **Ollama Lokal** (`127.0.0.1:11434`) | Kanvas alur node interaktif dengan toggle **Mode Web** vs **Mode Terminal Azure**, jembatan telemetri live Azure ARM (`rg-nfp-app`, `job-nfp`, `wb-*`, `run.log`), pop-up `Tanya AI Forensik`, konektor Azure DPAPI, `qwen2.5:7b` / `qwen2.5:1.5b` | Investigasi visual luring tanpa ketergantungan internet, inspeksi berdampingan antara tampilan visual Web dan keluaran terminal Azure/CLI nyata pada tiap tahap, serta inferensi AI privat tanpa biaya API cloud eksternal |
 
 Gambar [rancangan target awal](./docs/azure-architecture.png) masih memuat portal Container Apps dan VM uji yang belum dibangun. Keputusan desain arsitektur dicatat pada [Architecture Decision Records](./docs/adr/README.md).
 
@@ -57,7 +77,7 @@ flowchart TD
 Tiga batas keamanan forensik yang dijaga pada seluruh alur:
 
 1. Berkas bukti asli dibuka hanya dalam mode baca (read-only) dan tidak pernah dimodifikasi; analisis berjalan pada salinan kerja (`working/evidence.*`) setelah hash SHA-256 awal tercatat di `custody.jsonl` yang saling merantai (`prev_hash`, `entry_hash`) sesuai RFC 3227, lalu diverifikasi ulang (`evidence_rechecked`) sebelum `case_closed`.
-2. Seluruh deteksi primer (Beacon C2, DNS tunneling, eksfiltrasi data, unduhan berkas eksekusi, dan anomali sertifikat/JA4 TLS) memakai aturan deterministik berambang eksternal (`rules/detectors.json` dan `rules/ja4_watchlist.json`) sehingga setiap alert tertaut langsung ke `zeek_uid` dan `frame.number`.
+2. Seluruh deteksi primer (Beacon C2, DNS tunneling dengan pengecualian kueri SRV Active Directory, eksfiltrasi data, unduhan berkas eksekusi, anomali sertifikat/JA4 TLS, serta komunikasi C2/staging HTTP `http_c2`) memakai aturan deterministik berambang eksternal (`rules/detectors.json` dan `rules/ja4_watchlist.json`) sehingga setiap alert tertaut langsung ke `zeek_uid` dan `frame.number`.
 3. Lapisan 5b dibatasi pada lima tool read-only (`query_alerts`, `get_host_profile`, `query_zeek`, `lookup_packets`, `get_http_object_meta`) dengan batas maksimum 8 panggilan; setiap klaim divalidasi ulang oleh Deterministic Citation Verifier sebelum tampil di laporan, klaim yang tidak cocok dikarantina beserta bukti kontras (`mismatch`), jejak panggilan dicatat di `agent_trace.jsonl`, dan sistem beralih otomatis ke `--ai-mode off` bila Ollama lokal tidak aktif.
 
 ### Masukan Bukti: PCAP/PCAPNG (Wajib) dan TLS Key Log (Opsional)
@@ -72,46 +92,51 @@ Setiap tahap pipeline menghasilkan artefak terverifikasi hash dengan kriteria lu
 1. **Modul 1 (Collect):** Validasi magic `.pcap`/`.pcapng`, deteksi DSB (`pcapng_dsb`), validasi key log eksternal opsional, perhitungan SHA-256 streaming, penyalinan ke `working/evidence.<ext>` sesudah pencatatan bukti asli, dan penulisan `manifest.json`.
 2. **Modul 2 (Protect):** Pencatatan `evidence_registered`, `artifact_registered` tiap tahap, `evidence_rechecked` wajib sebelum `case_closed`, proteksi handle tertutup, dan pemeriksaan mandiri `nfp verify --head` (0 masalah, 0 peringatan).
 3. **Modul 3 (Extract):** Deteksi runtime otomatis (`auto|native|docker|wsl|python`) dengan Zeek JSON + `tshark` maupun fallback streaming pure-Python (`python-fallback`) menghasilkan `zeek/{conn,dns,http,ssl,files}.log`, `hosts.json`, objek karantina `http_objects/*.bin.quarantine` + `index.json`, dan indeks SQLite 12 kolom `packets.sqlite`.
-4. **Modul 4 (Detect):** Eksekusi empat detektor deterministik terhadap `rules/detectors.json` dan `rules/ja4_watchlist.json` (bebas JA4 peramban Chrome) menghasilkan `alerts.json` berstempel waktu UTC mikrodetik, endpoint IPv4/IPv6 tervalidasi, dan pemetaan `frame_number`.
+4. **Modul 4 (Detect):** Eksekusi lima detektor deterministik (`c2_beacon`, `dns_tunneling` bebas false positive SRV Active Directory, `data_exfiltration`, `executable_download`/`tls_anomaly`, dan `http_c2` untuk Direct-IP C2, scripting/LOLBin User-Agent & recon AV, serta unduhan berkamuflase MIME) terhadap `rules/detectors.json` dan `rules/ja4_watchlist.json` (bebas JA4 peramban Chrome) menghasilkan `alerts.json` berstempel waktu UTC mikrodetik, endpoint IPv4/IPv6 tervalidasi, dan pemetaan `frame.number`.
 5. **Lapisan 5b (Forensic Triage Agent & Citation Verifier):** Penyusunan kill-chain MITRE ATT&CK dan tanya jawab forensik dengan verifikasi sitasi ketat (`schemas/agent_findings.schema.json`). Klaim yang tidak konsisten (misalnya salah nomor frame atau salah koneksi Zeek) ditolak otomatis dengan diagnostik terstruktur (`mismatch.checks_failed`, `expected` vs `observed`) tanpa menampilkan teks bebas model.
-6. **Modul 5 (Report Korporat PDF & Timeline HTML):** Pembangkitan `timeline.html` luring (`Content-Security-Policy: default-src 'none'`) dan `report.pdf` berstandar DFIR korporat (NIST SP 800-86 & RFC 3227) lengkap dengan sampul resmi ITS (`TLP:AMBER`), 4 kartu KPI eksekutif, grafik linimasa vektor UTC, kartu temuan dengan filter Wireshark, tabel audit klaim dikarantina, dan lampiran rantai custody.
-7. **Web Studio Lokal & Azure Cloud Vault:** Antarmuka lokal (`python -m nfp web`) menampilkan kanvas node berjangkar port SVG, asisten pop-up `Tanya AI Forensik`, inspeksi artefak per modul, auto-connect Azure DPAPI, impor/verifikasi STIX 2.1, serta unggah bukti WORM dengan konfirmasi eksplisit.
+6. **Modul 5 (Report Korporat PDF 11 Bagian & Timeline HTML):** Pembangkitan `timeline.html` luring (`Content-Security-Policy: default-src 'none'`) dan `report.pdf` berstandar DFIR korporat 11 bagian (Mandiant / Unit 42 / The DFIR Report / SANS FOR572 / NIST SP 800-86 / RFC 3227) dalam tipografi lokal **Google Sans** & **Google Sans Code** (SIL OFL-1.1): sampul editorial asimetris berlogo ITS (`TLP:AMBER`), Executive Summary BLUF + Matriks Risiko 4 Tingkat, Ruang Lingkup & Master Evidence Table, Siklus Serangan + Grafik Linimasa Vektor + Matriks MITRE ATT&CK, Profil Lalu Lintas & Distribusi Protokol Zeek, Inventaris Host & Objek HTTP Karantina, Rincian Temuan + Packet Proof + perintah `tshark`, Audit Lapisan 5b + Tabel Klaim Dikarantina, Playbook Kontainmen 3 Horizon + Detection Engineering Suricata, Lampiran A IOC Ter-defang (`[.]`, `hxxp://`) + STIX 2.1, dan Lampiran B Chain of Custody RFC 3227 bernomor.
+7. **Web Studio Lokal V3, Mode Ganda & Azure ARM Bridge:** Antarmuka lokal (`python -m nfp web`) bergaya studio editorial menampilkan kanvas node berjangkar port SVG, toggle **Mode Web** vs **Mode Terminal Azure** pada setiap langkah pipeline & inspektor (menampilkan perintah `nfp`/`az`/`wb`, `run.log` worker `job-nfp`, dan log container `wb-arya` secara nyata), pop-up langsung `Tanya AI Forensik`, telemetri live Azure ARM (`GET /api/azure/workbench`), auto-connect DPAPI, impor/verifikasi STIX 2.1, serta unggah bukti WORM dengan konfirmasi eksplisit.
 
-### Cuplikan Antarmuka Web Studio Lokal
+### Cuplikan Antarmuka Web Studio V3 (Mode Web & Mode Terminal Azure)
 
-![Kanvas alur pipeline interaktif Web Studio lokal](./docs/screenshots/web-studio-canvas.png)
+![Kanvas alur pipeline interaktif Web Studio V3](./docs/screenshots/web-studio-canvas.png)
 
-*Kanvas node Web Studio (`Alur Pipeline`) menampilkan status langsung setiap modul, cabang `Terverifikasi` vs `Ditolak` pada Citation Verifier, linimasa UTC bawah, dan panel inspektor artefak nyata.*
+*Kanvas node Web Studio V3 (`Mode Web`) bertipografi Google Sans dan logo merek asli menampilkan ringkasan vital kasus, status setiap modul, cabang `Terverifikasi` vs `Ditolak` pada Citation Verifier, linimasa UTC, dan panel inspektor artefak nyata.*
+
+![Mode Terminal Azure pada Web Studio V3 menampilkan log worker job-nfp dan workbench](./docs/screenshots/web-studio-terminal-azure.png)
+
+*Toggle `Mode Terminal Azure` menyajikan keluaran terminal forensik nyata per tahap: perintah CLI `nfp`/`az`/`wb`, `run.log` eksekusi worker `job-nfp`, dan tail log container `wb-arya` yang tersanitasi.*
 
 ![Asisten pop-up Tanya AI Forensik dengan diagnostik mismatch](./docs/screenshots/web-studio-ai-popup.png)
 
-*Asisten pop-up `Tanya AI Forensik` di sudut kanan bawah menampilkan jawaban terverifikasi, filter Wireshark siap salin, serta alasan penolakan spesifik ketika sitasi bertabrakan dengan bukti.*
+*Asisten pop-up `Tanya AI Forensik` terbuka langsung dari tombol mana saja di studio, menampilkan jawaban terverifikasi, filter Wireshark siap salin, serta alasan penolakan spesifik ketika sitasi bertabrakan dengan bukti.*
 
-![Tampilan Azure Vault dengan tombol Hubungkan Azure dan unggah WORM](./docs/screenshots/web-studio-azure-worm.png)
+![Tampilan Azure Vault dengan telemetri live ARM, tombol Hubungkan Azure, dan unggah WORM](./docs/screenshots/web-studio-azure-worm.png)
 
-*Halaman `Azure & Kasus` menampilkan status autentikasi nyata (`stnfpkel3ev1212`), tombol `Hubungkan Azure (@student.its.ac.id)`, penjelajah kasus STIX/TSR, dan formulir unggah bukti berpenjaga konfirmasi WORM 20 hari.*
+*Halaman `Azure & Kasus` menampilkan status autentikasi nyata (`stnfpkel3ev1212`), telemetri live `rg-nfp-app` (`job-nfp-dcq2v`, 4 workbench `wb-*`, rule aktif `cases/_config/`), penjelajah kasus STIX/TSR, dan formulir unggah bukti berpenjaga konfirmasi WORM 20 hari.*
 
-### Cuplikan Laporan PDF Korporat DFIR (`report.pdf`)
+### Cuplikan Laporan PDF Korporat DFIR 11 Bagian (Google Sans)
 
-| Halaman Sampul & KPI Eksekutif | Rincian Temuan & Linimasa Vektor UTC | Audit Klaim Dikarantina (Lapisan 5b) |
+| Halaman Sampul Editorial & Kontrol Dokumen | Profil Lalu Lintas, Host & Temuan Teknis | Audit Lapisan 5b & Klaim Dikarantina |
 |---|---|---|
-| ![Sampul laporan PDF korporat](./docs/screenshots/report-pdf-cover.png) | ![Linimasa dan temuan teknis PDF](./docs/screenshots/report-pdf-findings.png) | ![Tabel audit klaim dikarantina PDF](./docs/screenshots/report-pdf-quarantine.png) |
+| ![Sampul laporan PDF korporat Google Sans](./docs/screenshots/report-pdf-cover.png) | ![Profil lalu lintas dan temuan teknis PDF Google Sans](./docs/screenshots/report-pdf-findings.png) | ![Tabel audit klaim dikarantina PDF Google Sans](./docs/screenshots/report-pdf-quarantine.png) |
 
-## Hasil Benchmark 5 PCAP Publik & Pengujian Otomatis
+## Hasil Benchmark 5 PCAP Publik, Kasus Cloud Azure & Pengujian Otomatis
 
-Seluruh pipeline (`Collect -> Protect -> Extract -> Detect -> Lapisan 5b -> Report -> Verify`) telah dijalankan dan diverifikasi pada lima rekaman lalu lintas publik nyata (engine `python-fallback`, Ollama lokal `qwen2.5:1.5b` dengan fallback otomatis ke `off`):
+Seluruh pipeline (`Collect -> Protect -> Extract -> Detect -> Lapisan 5b -> Report -> Verify`) telah dijalankan dan diverifikasi pada lima rekaman lalu lintas publik nyata (engine `python-fallback` + detektor V3 + PDF Google Sans 11 bagian) serta satu kasus impor live dari Azure Blob Vault:
 
-| No. | Berkas PCAP Publik | Sumber | Format & Ukuran | Paket / Host / Objek HTTP | Alert Modul 4 | Hasil Lapisan 5b (Citation Verifier) | PDF & Integritas |
+| No. | Berkas / Kasus | Sumber | Format & Ukuran | Paket / Host / Objek | Alert Modul 4 (V3) | Hasil Lapisan 5b (Citation Verifier) | PDF Google Sans & Integritas |
 |---|---|---|---|---|---|---|---|
-| 1 | `2023-07-Unit42-Wireshark-quiz.pcap` | Palo Alto Unit 42 / MTA | `pcap`, `1.42 MB` | `2.497` pkt / `29` host / `3` objek | `1` (`dns_tunneling`) | `mode=local`: `0` lulus / `1` dikarantina (Verifier menangkap mismatch `frame 13` oleh `qwen2.5:1.5b`) | `5` hlm, `verify_case` & `verify_handoff` `LULUS` |
-| 2 | `wireshark.pcapng` | Wireshark SampleCaptures | `pcapng`, `301 KB` | `1.095` pkt / `1` host / `70` baris `ssl.log` | `4` (`tls_anomaly`) | `4` lulus / `0` ditolak (fallback otomatis `mode=off`) | `5` hlm, `verify_case` & `verify_handoff` `LULUS` |
-| 3 | `m57-patents-http.pcap` | Digital Corpora M57-Patents | `pcap`, `218 KB` | `227` pkt / `2` host / `1` objek | `0` alert | `0` alert (triase bersih) | `3` hlm, `verify_case` & `verify_handoff` `LULUS` |
-| 4 | `ctu13-malware-http.pcap` | Stratosphere Lab CTU-13 | `pcap`, `3.5 KB` | `20` pkt / `2` host / `1` objek | `0` alert | `0` alert (triase bersih) | `3` hlm, `verify_case` & `verify_handoff` `LULUS` |
-| 5 | `cve-2014-0160-heartbleed.pcap` | CVE-2014-0160 OpenSSL Heartbleed | `pcap`, `22 KB` | `23` pkt / `2` host / `0` objek | `1` (`tls_anomaly`) | `mode=local`: `0` lulus / `1` dikarantina (`format_invalid` ditangkap Verifier) | `3` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 1 | `2023-07-Unit42-Wireshark-quiz.pcap` | Palo Alto Unit 42 / MTA | `pcap`, `1.42 MB` | `2.497` pkt / `29` host / `3` objek HTTP | `2` (`http_c2`: `623start.site` PowerShell/AV recon `T1071.001, T1059.001` & `guiatelefonos.com/data/czx.jpg` masquerade `T1105, T1036`; `0` FP AD SRV) | `2` lulus / `0` ditolak | `8` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 2 | `ctu13-malware-http.pcap` | Stratosphere Lab CTU-13 | `pcap`, `3.5 KB` | `20` pkt / `2` host / `1` objek HTTP | `1` (`http_c2`: `POST 45.9.74.78/c2sock`, `TeslaBrowser/5.5`, `T1071.001`) | `1` lulus / `0` ditolak | `6` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 3 | `wireshark.pcapng` | Wireshark SampleCaptures | `pcapng`, `301 KB` | `1.095` pkt / `1` host / `70` baris `ssl.log` | `4` (`tls_anomaly`) | `4` lulus / `0` ditolak | `7` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 4 | `cve-2014-0160-heartbleed.pcap` | CVE-2014-0160 OpenSSL Heartbleed | `pcap`, `22 KB` | `23` pkt / `2` host / `0` objek | `1` (`tls_anomaly`) | `1` lulus / `0` ditolak | `6` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 5 | `m57-patents-http.pcap` | Digital Corpora M57-Patents | `pcap`, `218 KB` | `227` pkt / `2` host / `1` objek HTTP | `0` alert (True Negative: lalu lintas Windows Update normal `download.windowsupdate.com`) | `0` alert (triase bersih) | `6` hlm, `verify_case` & `verify_handoff` `LULUS` |
+| 6 | `azure-arya-5b-quickstart` | Azure Cloud (`stnfpkel3ev1212`, `job-nfp-dcq2v`) | Impor Blob `cases/` + `evidence/` | Bundel STIX 2.1 + `.tsr` RFC 3161 + `run.log` + PCAP bukti | Terverifikasi `verify_stix_bundle()` (`valid=True`, digest sighting & `frame_sha256` cocok) | Tersedia untuk inspeksi Web Studio & Mode Terminal Azure | `verify_stix_bundle` `LULUS` |
 
-Hasil rangkaian pengujian otomatis pada cabang integrasi:
+Hasil rangkaian pengujian otomatis pada cabang integrasi (**145 uji otomatis lulus 100%**):
 
-- **Uji Unit (`tests/unit`):** `123` tes lulus (`OK`), mencakup Modul 1-5, Lapisan 5b, konektor Azure/STIX/WORM, perbaikan workbench, dan Web Studio.
+- **Uji Unit (`tests/unit`):** `135` tes lulus (`OK`), mencakup Modul 1-5, Lapisan 5b, konektor Azure ARM/Blob/STIX/WORM, perbaikan workbench, Web Studio V3, dan ekspor statis GitHub Pages.
 - **Evaluasi Ground Truth (`tests/eval`):** `2` tes lulus (`OK`), `evaluate.py --synthetic`: `TP=2 FP=0 FN=0 | Precision=1.00 Recall=1.00 F1=1.00`.
 - **Uji Integrasi & E2E (`tests/integration`):** `8` tes lulus (`OK`), termasuk eksekusi E2E PCAP nyata sampai `nfp verify --head`, `verify_handoff()`, validasi `schemas/agent_findings.schema.json`, dan `nfp ask --head`.
 - **Validasi Rule (`rules/`):** `python .github/scripts/validate_rules.py rules` lulus untuk `rules/detectors.json` dan `rules/ja4_watchlist.json` dengan `0` peringatan.
@@ -170,6 +195,9 @@ python -m nfp azure status --account stnfpkel3ev1212
 
 # 7. Buka antarmuka Web Studio lokal (default http://127.0.0.1:8765)
 python -m nfp web --cases-dir cases --storage-account stnfpkel3ev1212 --open
+
+# 8. Bangun bundel pratinjau statis Web Studio untuk GitHub Pages (tersanitasi, tanpa token/path lokal)
+python scripts/export_static_site.py --cases-dir cases --out dist-pages
 ```
 
 ### Pengujian dan Validasi Lokal
@@ -337,25 +365,28 @@ network-forensics-fp-kelompok3-fordig/
   src/nfp/
     cli.py                  # Orkestrator CLI: nfp run, detect, verify, report, triage, ask, web, azure
     pipeline.py             # Orkestrator pipeline end-to-end (Collect -> Protect -> Extract -> Detect -> 5b -> Report)
-    azure_client.py         # Konektor Azure Blob Storage (DPAPI auto-connect, WORM upload) & STIX 2.1 verifier
+    azure_client.py         # Konektor Azure Blob & ARM telemetry (DPAPI auto-connect, WORM, wb-*) & STIX 2.1 verifier
     collect/                # Modul 1: magic, streaming PCAP/pcapng, DSB, salinan kerja, manifest.json
     protect/                # Modul 2: SHA-256, chained custody.jsonl, verify
     extract/                # Modul 3: multi-engine (Zeek/tshark, Docker, WSL, pure-Python fallback)
-    detect/                 # Modul 4: 4 detektor aturan -> alerts.json
-    report/                 # Modul 5: timeline.html luring & report.pdf korporat (NIST SP 800-86 / RFC 3227)
+    detect/                 # Modul 4: 5 detektor aturan (termasuk http_c2 & filter AD SRV) -> alerts.json
+    report/                 # Modul 5: timeline.html luring & report.pdf korporat 11 bagian (NIST SP 800-86 / RFC 3227)
+      fonts/                #   static TrueType Google Sans & Google Sans Code (SIL OFL-1.1, offline)
     agent/                  # Lapisan 5b: 5 tool read-only, ReAct loop, Citation Verifier & diagnostik mismatch
-    web/                    # Antarmuka Web Studio lokal (nfp web) + pop-up AI + konektor Azure
+    web/                    # Antarmuka Web Studio V3 (Mode Web | Mode Terminal Azure, pop-up AI, logo lokal, Azure ARM)
   schemas/                  # Skema JSON kontrak antarmodul (agent_findings.schema.json)
   tests/
-    unit/                   # Uji unit tiap modul (123 tes)
+    unit/                   # Uji unit tiap modul (135 tes)
     integration/            # Uji integrasi tim dan E2E pipeline pada PCAP nyata (8 tes)
     eval/                   # Generator PCAP sintetis & evaluasi TP/FP/FN/F1 answer_key.yaml (2 tes)
   scripts/
+    export_static_site.py   # Ekspor bundel pratinjau statis GitHub Pages tersanitasi (dist-pages/)
     demo_agent.py           # Pembangkit artefak sintetis 5b tanpa PCAP atau layanan eksternal
     build_proposal_pdf.py   # Skrip pembangkit PDF rencana proyek akhir
   docs/
     assets/                 # Logo resmi ITS (logo-its.png, logo-its-banner.png)
-    screenshots/            # Bukti tangkapan layar Web Studio & hasil render report.pdf
+      logos/                #   12 logo merek resmi luring (Azure, Wireshark, Zeek, Ollama, Qwen, Python, SQLite, Docker, GH Actions, MITRE ATT&CK, STIX, ITS)
+    screenshots/            # 7 bukti tangkapan layar Web Studio V3 (Mode Web & Terminal Azure) & PDF Google Sans 11 bagian
     adr/                    # Architecture Decision Records
 ```
 
