@@ -69,10 +69,10 @@ def image_info() -> dict:
 
 
 def credential():
-    from azure.identity import DefaultAzureCredential
+    from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
     cid = os.environ.get("AZURE_CLIENT_ID")
-    # Di ACI: managed identity id-nfp-workbench. Di laptop: login `az` milik pengguna.
-    return DefaultAzureCredential(managed_identity_client_id=cid) if cid else DefaultAzureCredential()
+    # Di ACI: langsung pakai ManagedIdentityCredential dengan client_id eksplisit. Di laptop: login `az`.
+    return ManagedIdentityCredential(client_id=cid) if cid else DefaultAzureCredential()
 
 
 # ---------- penyimpanan ----------

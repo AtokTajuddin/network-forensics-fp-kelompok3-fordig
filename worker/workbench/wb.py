@@ -523,19 +523,37 @@ def cmd_rules(a):
         rules_test(d, a)
 
 
+def _find_watchdog_pid() -> int | None:
+    """Cari PID proses watchdog.py secara dinamis di /proc (aman bila PID 1 adalah /pause di ACI)."""
+    me = os.getpid()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    for entry in sorted(proc_root.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 10**9):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"watchdog.py" in cmdline:
+            return pid
+    return None
+
+
 def cmd_stop(a):
-    """Berhenti sekarang dengan rapi: watchdog (PID 1) menyimpan audit + /work, lalu container Stopped."""
+    """Berhenti sekarang dengan rapi: watchdog menyimpan audit + /work, lalu container Stopped."""
     import signal
     if not a.yes and input("hentikan workbench sekarang? rekaman & /work disimpan dulu [y/N] ").strip().lower() != "y":
         raise SystemExit("dibatalkan")
-    try:
-        cmdline = Path("/proc/1/cmdline").read_bytes()
-    except OSError:
-        cmdline = b""
-    if b"watchdog.py" not in cmdline:
-        raise SystemExit("PID 1 bukan watchdog workbench (bukan di dalam workbench?)")
-    os.kill(1, signal.SIGTERM)
-    print("watchdog diminta berhenti; sesi ini akan ditutup dalam beberapa detik.")
+    pid = _find_watchdog_pid()
+    if pid is None:
+        raise SystemExit("proses watchdog workbench tidak ditemukan (bukan di dalam workbench?)")
+    os.kill(pid, signal.SIGTERM)
+    print(f"watchdog (PID {pid}) diminta berhenti; sesi ini akan ditutup dalam beberapa detik.")
 
 
 def cmd_state(a):
@@ -555,22 +573,36 @@ def cmd_audit(a):
     st = c.store("cases")
     member = c.safe_member(a.member) if a.member else c.MEMBER
     raw = st.get(f"_workbench/{member}/audit/chain.jsonl")
-    lines = raw.decode().splitlines() if raw else []
+    lines = raw.decode(errors="replace").splitlines() if raw else []
     if a.action == "list":
-        for line in lines:
-            e = json.loads(line)
-            print(f"#{e['seq']:<4} {e['ended']}  {e['session_id']}  {e['entry_hash'][:12]}…")
+        for i, line in enumerate(lines, 1):
+            try:
+                e = json.loads(line)
+                print(f"#{e['seq']:<4} {e['ended']}  {e['session_id']}  {e['entry_hash'][:12]}…")
+            except (json.JSONDecodeError, KeyError, TypeError):
+                bad(f"baris {i}: entri chain.jsonl rusak (bukan JSON valid)")
         if not lines:
             print("(belum ada sesi terekam)")
         return
     problems = c.verify_chain(lines)
-    for line in lines:
-        e = json.loads(line)
+    for i, line in enumerate(lines, 1):
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # sudah dilaporkan oleh verify_chain
+        if not isinstance(e, dict) or not {"seq", "manifest", "manifest_sha256"} <= e.keys():
+            problems.append(f"baris {i}: field entri audit tidak lengkap")
+            continue
         m = st.get(e["manifest"])
         if m is None or c.sha256_bytes(m) != e["manifest_sha256"]:
             problems.append(f"#{e['seq']}: manifest hilang/diubah ({e['manifest']})")
             continue
-        for fname, h in json.loads(m)["files"].items():
+        try:
+            manifest_files = json.loads(m).get("files", {})
+        except (json.JSONDecodeError, AttributeError):
+            problems.append(f"#{e['seq']}: manifest bukan JSON valid ({e['manifest']})")
+            continue
+        for fname, h in manifest_files.items():
             data = st.get(e["manifest"].rsplit("/", 1)[0] + "/" + fname)
             if data is None or c.sha256_bytes(data) != h:
                 problems.append(f"#{e['seq']}: {fname} hilang/diubah")
