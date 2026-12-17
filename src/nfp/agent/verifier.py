@@ -11,6 +11,7 @@ LABELS = {
     "executable_download": ("unduhan berkas eksekusi", "Command and Control"),
     "c2_beacon": ("beacon C2", "Command and Control"),
     "dns_tunneling": ("DNS tunneling", "Command and Control"),
+    "http_c2": ("komunikasi C2 / staging HTTP", "Command and Control"),
     "data_exfiltration": ("eksfiltrasi data", "Exfiltration"),
     "tls_anomaly": ("anomali TLS", "Observasi TLS"),
     "http_request": ("permintaan HTTP", "Observasi HTTP"),

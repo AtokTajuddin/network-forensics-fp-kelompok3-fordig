@@ -5,6 +5,7 @@ from nfp.detect.detectors import (
     detect_data_exfiltration,
     detect_dns_tunneling,
     detect_exec_and_tls,
+    detect_http_c2,
     run_detectors,
 )
 from nfp.detect.io import write_alerts
@@ -15,6 +16,7 @@ __all__ = [
     "detect_data_exfiltration",
     "detect_dns_tunneling",
     "detect_exec_and_tls",
+    "detect_http_c2",
     "load_config",
     "load_ja4_watchlist",
     "run_detectors",

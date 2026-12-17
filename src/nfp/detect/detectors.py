@@ -60,6 +60,42 @@ MULTI_PART_SUFFIXES = {
     "com.cn",
 }
 
+AD_SRV_PREFIX_RE = re.compile(r"^_[a-z0-9-]+\._(?:tcp|udp)\.", re.IGNORECASE)
+HTTP_C2_URI_RE = re.compile(
+    r"(?:^|/)(?:c2|c2sock|sock|gate|panel|beacon|cmd)(?:[/?&#._-]|$)",
+    re.IGNORECASE,
+)
+HTTP_SCRIPTING_UA_TOKENS = (
+    "windowspowershell",
+    "powershell",
+    "certutil",
+    "bitsadmin",
+    "mshta",
+    "wscript",
+    "cscript",
+)
+HTTP_RECON_QUERY_RE = re.compile(
+    r"(?:[?&](?:status=(?:start|install)|av=))",
+    re.IGNORECASE,
+)
+HTTP_MASQ_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".pdf", ".txt")
+HTTP_MASQ_MIMES = {
+    "text/html",
+    "application/x-dosexec",
+    "application/octet-stream",
+    "application/x-msdownload",
+    "application/x-executable",
+}
+STANDARD_BROWSER_UA_TOKENS = (
+    "mozilla/5.0",
+    "chrome/",
+    "firefox/",
+    "safari/",
+    "edg/",
+    "microsoft bits/",
+    "windows-update-agent",
+)
+
 
 def shannon_entropy(text: str) -> float:
     """Hitung entropi Shannon (bit per karakter) untuk mendeteksi string acak/terenkode."""
@@ -352,6 +388,13 @@ def detect_dns_tunneling(
         if not (src and dst_ip and raw_query):
             continue
         q_lower = raw_query.lower()
+        qtype_name = str(rec.get("qtype_name") or "").upper()
+        if (
+            qtype_name == "SRV"
+            or AD_SRV_PREFIX_RE.match(q_lower)
+            or "._msdcs." in q_lower
+        ):
+            continue
         if q_lower.endswith((".in-addr.arpa", ".ip6.arpa", ".local")) or q_lower in ("in-addr.arpa", "ip6.arpa"):
             continue
         parent = _etld_plus_one(q_lower)
@@ -551,9 +594,8 @@ def detect_exec_and_tls(
         uid = hrec.get("uid")
         if uid:
             http_by_uid[str(uid)].append(hrec)
-        for fuid in hrec.get("resp_fuids") or []:
-            if fuid:
-                http_by_fuid[str(fuid)] = hrec
+        for fuid in _as_str_list(hrec.get("resp_fuids")):
+            http_by_fuid[fuid] = hrec
 
     def pick_http(frec: dict, conn_uids: list[str]) -> dict | None:
         fuid = frec.get("fuid")
@@ -581,7 +623,7 @@ def detect_exec_and_tls(
     seen_file_keys: set[tuple[str, str]] = set()
     for frec in files_records:
         sha = str(frec.get("sha256") or "").lower()
-        cuids = [str(u) for u in (frec.get("conn_uids") or ([frec["uid"]] if frec.get("uid") else [])) if u]
+        cuids = _as_str_list(frec.get("conn_uids")) or _as_str_list(frec.get("uid"))
         if sha:
             for u in cuids or [""]:
                 seen_file_keys.add((u, sha))
@@ -607,7 +649,7 @@ def detect_exec_and_tls(
     for frec, from_obj in combined_files:
         mime = str(frec.get("mime_type") or "").lower()
         filename = str(frec.get("filename") or "").lower()
-        conn_uids = [str(u) for u in (frec.get("conn_uids") or ([frec["uid"]] if frec.get("uid") else [])) if u]
+        conn_uids = _as_str_list(frec.get("conn_uids")) or _as_str_list(frec.get("uid"))
         matched_http = pick_http(frec, conn_uids)
         matched_conn = next((conn_by_uid[u] for u in conn_uids if u in conn_by_uid), None)
         uri = str((matched_http or {}).get("uri") or frec.get("uri") or "").lower()
@@ -752,6 +794,227 @@ def detect_exec_and_tls(
     return alerts
 
 
+def _strip_host_port(host_header: str) -> str:
+    raw = str(host_header or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("[") and "]" in raw:
+        return raw[1:].split("]", 1)[0].strip().rstrip(".")
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0].strip().rstrip(".")
+    return raw.rstrip(".")
+
+
+def _safe_port(port_raw, default: int = 80) -> int:
+    if port_raw is None or isinstance(port_raw, bool):
+        return default
+    try:
+        p = int(port_raw)
+    except (TypeError, ValueError):
+        return default
+    return p if 0 <= p <= 65535 else default
+
+
+def _as_str_list(raw) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if x is not None and not isinstance(x, bool) and str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def detect_http_c2(
+    http_records: list[dict],
+    files_records: list[dict],
+    cfg: DetectConfig,
+    sqlite_path: Path | None = None,
+    *,
+    conn_records: list[dict] | None = None,
+    http_objects: list[dict] | None = None,
+    ip_domains: dict[str, set[str]] | None = None,
+    db_conn: sqlite3.Connection | None = None,
+) -> list[dict]:
+    """Detektor 5: Komunikasi C2 / staging HTTP eksternal berkeyakinan tinggi.
+
+    Mencakup tiga pola nyata tanpa mengubah skema rules/detectors.json:
+    1. HTTP langsung ke IP eksternal (Direct-IP C2) dengan POST, URI C2, atau UA non-standar.
+    2. User-Agent scripting/LOLBin (PowerShell/certutil/bitsadmin/mshta/wscript/cscript)
+       atau parameter recon/staging AV pada HTTP eksternal.
+    3. Unduhan berkamuflase ekstensi media/dokumen dengan User-Agent kosong atau MIME respons
+       tidak cocok (mis. text/html atau biner eksekusi).
+    """
+    conn_by_uid = {str(r["uid"]): r for r in (conn_records or []) if r.get("uid")}
+    mime_by_fuid: dict[str, set[str]] = defaultdict(set)
+    mime_by_uid: dict[str, set[str]] = defaultdict(set)
+    for frec in files_records or []:
+        m = str(frec.get("mime_type") or "").split(";", 1)[0].strip().lower()
+        if not m:
+            continue
+        fuid = frec.get("fuid")
+        if fuid:
+            mime_by_fuid[str(fuid)].add(m)
+        cuids = _as_str_list(frec.get("conn_uids")) or _as_str_list(frec.get("uid"))
+        for u in cuids:
+            mime_by_uid[u].add(m)
+
+    obj_mime_by_uid_uri: dict[tuple[str, str], set[str]] = defaultdict(set)
+    obj_mime_by_uid: dict[str, set[str]] = defaultdict(set)
+    for obj in http_objects or []:
+        m = str(obj.get("mime_type") or "").split(";", 1)[0].strip().lower()
+        uid = str(obj.get("zeek_uid") or obj.get("uid") or "")
+        ouri = str(obj.get("uri") or "")
+        if m and uid:
+            obj_mime_by_uid[uid].add(m)
+            if ouri:
+                obj_mime_by_uid_uri[(uid, ouri)].add(m)
+
+    grouped: dict[tuple[str, str, int], dict] = {}
+    for hrec in http_records or []:
+        src = _format_endpoint(hrec.get("id.orig_h"))
+        dst = _format_endpoint(hrec.get("id.resp_h"))
+        port = _safe_port(hrec.get("id.resp_p"), 80)
+        if not (src and dst) or not _is_external_ip(dst):
+            continue
+
+        host_clean = _strip_host_port(str(hrec.get("host") or ""))
+        if (
+            dst in cfg.allowlist.ips
+            or (host_clean and _is_allowlisted_domain(host_clean, cfg.allowlist.domains))
+            or _is_allowlisted_ip_via_domains(dst, ip_domains, cfg.allowlist.domains)
+        ):
+            continue
+
+        method = str(hrec.get("method") or "").upper()
+        uri = str(hrec.get("uri") or "")
+        uri_path = uri.split("?", 1)[0]
+        ua = str(hrec.get("user_agent") or "").strip()
+        ua_low = ua.lower()
+        uid = str(hrec.get("uid") or "")
+
+        resp_mimes: set[str] = set()
+        raw_rm = hrec.get("resp_mime_types")
+        if isinstance(raw_rm, list):
+            for rm in raw_rm:
+                m = str(rm or "").split(";", 1)[0].strip().lower()
+                if m:
+                    resp_mimes.add(m)
+        elif isinstance(raw_rm, str) and raw_rm.strip():
+            resp_mimes.add(raw_rm.split(";", 1)[0].strip().lower())
+        for fuid in _as_str_list(hrec.get("resp_fuids")):
+            if fuid in mime_by_fuid:
+                resp_mimes.update(mime_by_fuid[fuid])
+        if uid:
+            if (uid, uri) in obj_mime_by_uid_uri:
+                resp_mimes.update(obj_mime_by_uid_uri[(uid, uri)])
+            elif not resp_mimes:
+                resp_mimes.update(obj_mime_by_uid.get(uid, set()))
+                resp_mimes.update(mime_by_uid.get(uid, set()))
+
+        hit_reasons: list[str] = []
+        hit_attacks: list[str] = []
+        hit_score = 0
+
+        # Pola 1: Direct-IP HTTP C2 (Host header adalah IP mentah cocok dst eksternal)
+        host_is_dst_ip = False
+        if host_clean:
+            try:
+                host_is_dst_ip = str(ipaddress.ip_address(host_clean)) == dst
+            except ValueError:
+                host_is_dst_ip = False
+
+        if host_is_dst_ip:
+            has_c2_uri = bool(HTTP_C2_URI_RE.search(uri_path))
+            non_standard_ua = (not ua) or not any(tok in ua_low for tok in STANDARD_BROWSER_UA_TOKENS)
+            if method == "POST" or has_c2_uri or non_standard_ua:
+                hit_score = max(hit_score, 82)
+                for tid in ("T1071.001",):
+                    if tid not in hit_attacks:
+                        hit_attacks.append(tid)
+                hit_reasons.append(
+                    f"HTTP {method or 'GET'} langsung ke IP eksternal {dst} "
+                    f"(URI {uri or '/'}, User-Agent {ua or 'kosong'})"
+                )
+
+        # Pola 2: Scripting / LOLBin User-Agent atau parameter recon/staging AV
+        matched_ua_tok = next((tok for tok in HTTP_SCRIPTING_UA_TOKENS if tok in ua_low), None)
+        matched_recon = bool(HTTP_RECON_QUERY_RE.search(uri))
+        if matched_ua_tok or matched_recon:
+            hit_score = max(hit_score, 85)
+            for tid in ("T1071.001", "T1059.001"):
+                if tid not in hit_attacks:
+                    hit_attacks.append(tid)
+            target_label = f"{host_clean or dst}{uri}"
+            if matched_ua_tok:
+                hit_reasons.append(
+                    f"User-Agent scripting/LOLBin ({ua}) pada HTTP eksternal ke {target_label}"
+                )
+            if matched_recon:
+                hit_reasons.append(
+                    f"parameter recon/staging AV terdeteksi pada URI HTTP eksternal ({target_label})"
+                )
+
+        # Pola 3: Unduhan berkamuflase ekstensi media/dokumen (UA kosong atau MIME tidak cocok)
+        has_media_ext = uri_path.lower().endswith(HTTP_MASQ_EXTS)
+        bad_mimes = sorted(m for m in resp_mimes if m in HTTP_MASQ_MIMES)
+        if has_media_ext and (not ua or bad_mimes):
+            hit_score = max(hit_score, 78)
+            for tid in ("T1105", "T1036"):
+                if tid not in hit_attacks:
+                    hit_attacks.append(tid)
+            details = []
+            if not ua:
+                details.append("User-Agent kosong")
+            if bad_mimes:
+                details.append(f"MIME respons {', '.join(bad_mimes)}")
+            hit_reasons.append(
+                f"unduhan berkamuflase ekstensi media/dokumen ke {host_clean or dst}{uri} ({'; '.join(details)})"
+            )
+
+        if not hit_reasons:
+            continue
+
+        gkey = (src, dst, port)
+        grp = grouped.setdefault(
+            gkey,
+            {"score": 0, "reasons": [], "reason_set": set(), "attacks": [], "uids": [], "recs": []},
+        )
+        grp["score"] = max(grp["score"], hit_score)
+        for r in hit_reasons:
+            if r not in grp["reason_set"]:
+                grp["reason_set"].add(r)
+                grp["reasons"].append(r)
+        for tid in hit_attacks:
+            if tid not in grp["attacks"]:
+                grp["attacks"].append(tid)
+        if uid:
+            grp["uids"].append(uid)
+            if uid in conn_by_uid:
+                grp["recs"].append(conn_by_uid[uid])
+        grp["recs"].append(hrec)
+
+    alerts = []
+    for (src, dst, port), grp in sorted(grouped.items()):
+        starts, ends = _record_bounds(grp["recs"])
+        alerts.append(
+            _make_alert(
+                alert_type="http_c2",
+                severity="high",
+                score=grp["score"],
+                attack=grp["attacks"],
+                src=src,
+                dst=_format_endpoint(dst, port),
+                timestamps=starts,
+                end_timestamps=ends,
+                reasons=grp["reasons"],
+                uids=grp["uids"],
+                sqlite_path=sqlite_path,
+                conn_records=conn_records,
+                db_conn=db_conn,
+            )
+        )
+    return alerts
+
+
 def run_detectors(
     case_dir: Path,
     config: DetectConfig | None = None,
@@ -800,6 +1063,18 @@ def run_detectors(
                 ja4_watchlist=ja4_watchlist,
                 conn_records=conn_records,
                 http_objects=http_objects,
+                db_conn=db_conn,
+            )
+        )
+        alerts.extend(
+            detect_http_c2(
+                http_records,
+                files_records,
+                cfg,
+                sqlite_path,
+                conn_records=conn_records,
+                http_objects=http_objects,
+                ip_domains=ip_domains,
                 db_conn=db_conn,
             )
         )
