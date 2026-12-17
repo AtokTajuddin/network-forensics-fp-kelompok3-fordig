@@ -251,6 +251,39 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.pdf())
         self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.html())
 
+    def test_corporate_pdf_cover_kpi_quarantine_audit_and_zero_alert_rendering(self):
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+
+        cdir = make_case(self.root / "case_corp")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        run_triage(cdir, cdir, ai_mode="off", custody=log)
+
+        out_dir = self.root / "out_corp"
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_raw = write_pdf(load_case(cdir), out_dir).read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+        self.assertTrue(pdf_raw.startswith("%PDF"))
+        self.assertIn("TLP:AMBER", pdf_text)
+        self.assertIn("Integritas bukti: LULUS", pdf_text)
+        self.assertIn("Semua waktu dalam UTC kecuali diberi label WIB", pdf_text)
+        self.assertIn("Halaman 1 dari", pdf_text)
+        # Tabel audit klaim dikarantina menampilkan fakta penolakan A-04 tanpa membocorkan teks tak terverifikasi
+        self.assertIn("Audit Klaim Dikarantina", pdf_text)
+        self.assertIn("DITOLAK", pdf_text)
+        self.assertIn("packets.sqlite", pdf_text)
+
+        # Uji kasus 0 alert tetap merender PDF korporat valid
+        (self.case / "alerts.json").write_text("[]", encoding="utf-8")
+        (self.case / "agent_findings.json").unlink()
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            zero_raw = write_pdf(load_case(self.case), self.root / "out_zero").read_bytes().decode("latin-1")
+        self.assertTrue(zero_raw.startswith("%PDF"))
+        self.assertIn("NIHIL", zero_raw)
+        self.assertNotIn("Lapisan 5b", zero_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

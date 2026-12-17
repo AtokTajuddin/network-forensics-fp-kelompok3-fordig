@@ -52,6 +52,7 @@ class CaseData:
     custody: list     # entri custody.jsonl yang utuh
     agent_findings: list | None  # None kalau Lapisan 5b tidak dijalankan
     integrity: VerifyResult
+    http_objects: list = None  # objek HTTP terkarantina dari http_objects/index.json (opsional)
     agent_mode: str | None = None
     agent_requested_mode: str | None = None
     agent_status: str | None = None
@@ -59,6 +60,10 @@ class CaseData:
     agent_trace_sha256: str | None = None
     agent_handoff_verified: bool = False
     agent_handoff_error: str | None = None
+
+    def __post_init__(self):
+        if self.http_objects is None:
+            self.http_objects = []
 
 
 def _normalize_manifest(raw: dict) -> dict:
@@ -117,6 +122,7 @@ def load_case(case_dir, evidence_dir=None):
         custody=custody,
         agent_findings=agent_findings,
         integrity=integrity,
+        http_objects=_http_objects(case_dir),
         agent_mode=agent_meta["mode"],
         agent_requested_mode=agent_meta["requested_mode"],
         agent_status=agent_meta["status"],
@@ -204,6 +210,21 @@ def _in_lan(ip):
     return any(addr.version == net.version and addr in net for net in LAN)
 
 
+def _http_objects(case_dir: Path) -> list:
+    """Baca daftar objek HTTP terkarantina dari http_objects/index.json (atau metadata.json)."""
+    for rel in ("http_objects/index.json", "http_objects/metadata.json"):
+        path = case_dir / rel
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return []
+        if isinstance(data, list):
+            return [r for r in data if isinstance(r, dict)]
+    return []
+
+
 def _normalize_finding(f: dict, *, require_citations: bool = True) -> dict:
     citations = _as_list(f.get("citations"))
     verified = f.get("verified") is True
@@ -220,6 +241,12 @@ def _normalize_finding(f: dict, *, require_citations: bool = True) -> dict:
         "frame_number": f.get("frame_number"),
         "filter": f.get("filter") or (wireshark_filter([f["frame_number"]]) if type(f.get("frame_number")) is int and f["frame_number"] > 0 else ""),
         "start_utc": f.get("start_utc"),
+        "reason": f.get("reason") if isinstance(f.get("reason"), str) else None,
+        "mismatch": f.get("mismatch") if isinstance(f.get("mismatch"), dict) else None,
+        "relation": f.get("relation") if isinstance(f.get("relation"), dict) else None,
+        "previous_alert_id": f.get("previous_alert_id"),
+        "host_evidence": f.get("host_evidence") if isinstance(f.get("host_evidence"), dict) else None,
+        "target_evidence": f.get("target_evidence") if isinstance(f.get("target_evidence"), dict) else None,
     }
 
 
