@@ -21,7 +21,7 @@ bukti.pcap(ng) [+ sslkeys.log]
 <kasus>/manifest.json     format, jumlah paket, rentang UTC, jam lokal, status key log
    │  nfp extract     (Modul 3)
    ▼
-<kasus>/zeek/*.log        JSON, waktu UTC ISO 8601 (conn, dns, http, ssl, files + dhcp, kerberos, ...)
+<kasus>/zeek/*.log        JSON, ts = detik epoch UTC (conn, dns, http, ssl, files + dhcp, kerberos, ...)
 <kasus>/packets.sqlite    satu baris per frame + zeek_uid
 <kasus>/http_objects/     <sha256>.bin.quarantine (0444) + index.json
 <kasus>/hosts.json        IP, MAC, hostname, username, User-Agent, peran, frame sumber
@@ -69,6 +69,7 @@ Extract hanya membaca salinan kerja. Sebelum mulai, hash salinan kerja dicek ter
 1. **Zeek** dijalankan dengan opsi berikut:
    - `-D` (uid deterministik) dan `-C`.
    - Script `hash-all-files` (sha256 di `files.log`) dan `mac-logging`, ditambah JA4 bila tersedia.
+   - `ts` memakai bawaan Zeek: detik epoch UTC (angka). Detect (Modul 4) menghitung interval beacon dari angka ini, jadi jangan diganti ke ISO 8601 tanpa menyesuaikan Detect.
    - `site/local.zeek` **tidak** dimuat, karena berisi lookup DNS ke internet.
 2. **tshark satu lintasan** membangun `packets.sqlite`, tabel `packets`:
    - Kolom kontrak: `frame_number`, `ts_utc`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `proto`.
@@ -300,7 +301,7 @@ PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_collect.py" -v
 PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_extract.py" -v
 
 # Integrasi penuh dengan Zeek + tshark (di image worker):
-# U-01, U-03 (key log & DSB), U-04, uid deterministik, serah terima ke Lapisan 5b
+# U-01, U-03 (key log & DSB), U-04, uid deterministik, serah terima ke Detect dan Lapisan 5b
 docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH=/repo/src \
   -v "$PWD":/repo:ro --workdir /repo --entrypoint python3 ghcr.io/atoktajuddin/nfp:main \
   -m unittest discover -s tests/integration -p "test_collect_extract.py" -v

@@ -1,4 +1,8 @@
-"""Jalankan Zeek secara luring dan simpan log JSON ber-stempel UTC ke <kasus>/zeek/."""
+"""Jalankan Zeek secara luring dan simpan log JSON ke <kasus>/zeek/.
+
+`ts` memakai bawaan Zeek: detik epoch UTC (angka). Modul 4 (Detect) menghitung interval dari angka ini,
+jadi jangan diganti ke ISO 8601 tanpa menyesuaikan Detect.
+"""
 import json
 import shutil
 from pathlib import Path
@@ -11,10 +15,7 @@ SCRIPTS = (
     "frameworks/files/hash-all-files",  # md5/sha1/sha256 di files.log
     "policy/protocols/conn/mac-logging",  # orig_l2_addr/resp_l2_addr di conn.log untuk profil host
 )
-OPTIONS = (
-    "LogAscii::use_json=T",
-    "LogAscii::json_timestamps=JSON::TS_ISO8601",  # waktu UTC ISO 8601, bukan detik epoch
-)
+OPTIONS = ("LogAscii::use_json=T",)
 
 
 def zeek_version(exe):

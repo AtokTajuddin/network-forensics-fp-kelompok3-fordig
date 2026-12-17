@@ -3,6 +3,7 @@ import calendar
 import datetime as dt
 import shutil
 import subprocess
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 
 SEP = "\x1f"  # pemisah kolom tshark: tidak mungkin muncul di header HTTP yang sah
@@ -87,6 +88,19 @@ def iso_ns(text):
     """ISO 8601 UTC dari Zeek ("...T03:00:02.170000Z") -> nanodetik."""
     t = dt.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
     return calendar.timegm(t.utctimetuple()) * 1_000_000_000 + t.microsecond * 1000
+
+
+def zeek_ns(value):
+    """`ts` Zeek -> nanodetik. Terima detik epoch (bawaan Zeek) maupun ISO 8601."""
+    if isinstance(value, bool):
+        raise ValueError("ts tidak valid")
+    if isinstance(value, (int, float)):
+        return int((Decimal(repr(value)) * 1_000_000_000).to_integral_value())
+    text = str(value).strip()
+    try:
+        return int((Decimal(text) * 1_000_000_000).to_integral_value())
+    except InvalidOperation:
+        return iso_ns(text)
 
 
 def ns_utc(ns):

@@ -15,7 +15,7 @@ from pathlib import Path
 import pcapgen
 
 from nfp.agent.evidence import Evidence
-from nfp.extract.common import AGG, SEP, epoch_ns, iso_ns, iter_rows, ns_utc
+from nfp.extract.common import AGG, SEP, epoch_ns, iso_ns, iter_rows, ns_utc, zeek_ns
 from nfp.extract.hosts import build_hosts, is_external, is_internal
 from nfp.extract.packets import FIELDS, assign_uids, parse_rows, write_db
 
@@ -34,7 +34,8 @@ def row(n, t, src, dst, sport=None, dport=None, proto=None, **extra):
 
 
 def conn(uid, t, a, ap, b, bp, proto="tcp", duration=1.0):
-    return {"uid": uid, "ts": ns_utc((pcapgen.START + t) * 10**9), "id.orig_h": a, "id.orig_p": ap,
+    # ts berupa detik epoch (float), sama dengan keluaran Zeek
+    return {"uid": uid, "ts": pcapgen.START + t + 0.0, "id.orig_h": a, "id.orig_p": ap,
             "id.resp_h": b, "id.resp_p": bp, "proto": proto, "duration": duration}
 
 
@@ -44,6 +45,10 @@ class TimeTest(unittest.TestCase):
         self.assertEqual(epoch_ns("1793329200.5"), 1793329200500000000)
         self.assertEqual(ns_utc(1793329200123456789), "2026-10-30T03:00:00.123456Z")
         self.assertEqual(iso_ns("2026-10-30T03:00:00.123456Z"), 1793329200123456000)
+        # ts Zeek: epoch (bawaan, dipakai Detect) maupun ISO; tanpa galat pembulatan float
+        self.assertEqual(zeek_ns(1793329200.123456), 1793329200123456000)
+        self.assertEqual(zeek_ns(1793329200), 1793329200000000000)
+        self.assertEqual(zeek_ns("2026-10-30T03:00:00.123456Z"), 1793329200123456000)
 
     def test_iter_rows_does_not_split_on_aggregator(self):
         # str.splitlines() memotong di \x1e; iter_rows harus tetap satu baris.

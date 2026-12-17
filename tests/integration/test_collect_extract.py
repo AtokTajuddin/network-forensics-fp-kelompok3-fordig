@@ -17,7 +17,9 @@ import pcapgen  # noqa: E402
 
 from nfp.agent import CaseTools, run_triage  # noqa: E402
 from nfp.collect import collect  # noqa: E402
+from nfp.detect import run_detectors  # noqa: E402
 from nfp.extract import extract  # noqa: E402
+from nfp.extract.common import ns_utc, zeek_ns  # noqa: E402
 from nfp.protect import verify_case  # noqa: E402
 
 TOOLS = ("zeek", "tshark", "capinfos", "openssl")
@@ -72,6 +74,8 @@ class CollectExtractTest(unittest.TestCase):
         self.assertEqual(names, {pcapgen.TLS_SNI: False, pcapgen.TLS_HOST: False})
         for log in ("conn", "dns", "http", "ssl", "files"):
             self.assertTrue((case / "zeek" / f"{log}.log").is_file())
+        conns = [json.loads(x) for x in (case / "zeek" / "conn.log").read_text().splitlines()]
+        self.assertTrue(all(isinstance(c["ts"], float) for c in conns))  # kontrak dengan Detect: epoch
         objs = self.objects(case)
         self.assertEqual([o["filename"] for o in objs], ["payload.bin"])
         self.assertEqual(objs[0]["sha256"], sha256(pcapgen.HTTP_BODY))
@@ -108,7 +112,7 @@ class CollectExtractTest(unittest.TestCase):
         http = json.loads((case / "zeek" / "http.log").read_text().splitlines()[0])
         obj = self.objects(case)[0]
         alerts = [{"alert_id": "UJI-1", "type": "executable_download", "severity": "high", "score": 80,
-                   "src": pcapgen.CLIENT_IP, "dst": f"{pcapgen.WEB_IP}:80", "start_utc": http["ts"],
+                   "src": pcapgen.CLIENT_IP, "dst": f"{pcapgen.WEB_IP}:80", "start_utc": ns_utc(zeek_ns(http["ts"])),
                    "end_utc": obj["ts_utc"], "reasons": ["uji serah terima"], "zeek_uid": [http["uid"]],
                    "frame_number": [11, obj["frame_number"]]}]
         (case / "alerts.json").write_text(json.dumps(alerts))
@@ -117,6 +121,16 @@ class CollectExtractTest(unittest.TestCase):
         self.assertEqual([h["ip"] for h in tools.get_host_profile(pcapgen.HOSTNAME)], [pcapgen.CLIENT_IP])
         result = run_triage(case, self.root / "sesi", ai_mode="off")
         self.assertTrue(result["findings"] and all(f["verified"] for f in result["findings"]))
+
+    def test_detect_handoff(self):
+        """Modul 4 membaca keluaran Extract: alert punya waktu, uid, dan frame."""
+        case, _, _ = self.run_case("serah-terima-detect", self.plain)
+        alerts = run_detectors(case)
+        download = [a for a in alerts if a["type"] == "executable_download"]
+        self.assertEqual(len(download), 1, alerts)
+        self.assertTrue(download[0]["start_utc"].endswith("Z"))
+        self.assertTrue(download[0]["zeek_uid"])
+        self.assertIn(11, download[0]["frame_number"])
 
 
 if __name__ == "__main__":

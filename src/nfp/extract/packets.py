@@ -13,7 +13,7 @@ import os
 import sqlite3
 from contextlib import closing
 
-from nfp.extract.common import ExtractError, epoch_ns, iso_ns, iter_rows, ns_utc, run, truthy, tshark_cmd
+from nfp.extract.common import ExtractError, epoch_ns, iter_rows, ns_utc, run, truthy, tshark_cmd, zeek_ns
 
 FIELDS = [
     "frame.number", "frame.time_epoch", "frame.len", "frame.protocols", "_ws.col.Protocol",
@@ -160,8 +160,8 @@ def _conn_index(conns):
             proto = c["proto"]
             a = (c["id.orig_h"], c["id.orig_p"] if proto != "icmp" else None)
             b = (c["id.resp_h"], c["id.resp_p"] if proto != "icmp" else None)
-            start = iso_ns(c["ts"])
-        except (KeyError, TypeError, ValueError):
+            start = zeek_ns(c["ts"])
+        except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
         index.setdefault((proto, *sorted((a, b), key=str)), []).append((start, c["uid"]))
     return {k: ([s for s, _ in sorted(v)], [u for _, u in sorted(v)]) for k, v in index.items()}
