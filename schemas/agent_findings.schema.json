@@ -46,7 +46,7 @@
           "required": ["basis", "elapsed_seconds"],
           "properties": {
             "basis": {"enum": ["connection", "sha256", "dns_resolution", "domain", "destination", "sequence"]},
-            "elapsed_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}
+            "elapsed_seconds": {"type": "number", "minimum": 0, "maximum": 1800}
           }
         },
         "host_evidence": {

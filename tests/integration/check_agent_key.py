@@ -48,6 +48,8 @@ def verified_session(tools, path, mode):
         attach_profile(tools.data, replay)
     if TARGETS.search(query):
         attach_targets(tools.data, replay)
+        if "target_evidence" not in replay:
+            replay["claim"] += " Tidak ada indikator kategori data yang dapat dikonfirmasi."
     if replay != item:
         raise ValueError("Teks, sitasi, atau bukti tambahan berbeda dari sumber.")
     return result["query"], item

@@ -231,3 +231,32 @@ class GroundingTests(unittest.TestCase):
             c.pop("previous_alert_id")
             c.pop("relation")
             self.assertNotIn("relation", chronological([a, c], data)[1])
+
+    def test_same_timestamp_connection_correlation_and_clean_seconds_format(self):
+        a = {
+            "verified": True,
+            "alert_id": "A-01",
+            "zeek_uid": "CdemoHttp",
+            "src": "10.0.0.7",
+            "dst": "192.0.2.80",
+            "frame_number": 5,
+            "start_utc": "2026-12-01T03:14:05Z",
+            "claim": "Klaim 1.",
+            "citations": ["A-01", "CdemoHttp", "frame 5", "10.0.0.7", "192.0.2.80"],
+        }
+        b = {
+            "verified": True,
+            "alert_id": "A-02",
+            "zeek_uid": "CdemoHttp",
+            "src": "10.0.0.7",
+            "dst": "192.0.2.80",
+            "frame_number": 5,
+            "start_utc": "2026-12-01T03:14:05Z",
+            "claim": "Klaim 2.",
+            "citations": ["A-02", "CdemoHttp", "frame 5", "10.0.0.7", "192.0.2.80"],
+        }
+        linked = chronological([a, b])
+        self.assertEqual(linked[1]["relation"], {"basis": "connection", "elapsed_seconds": 0.0})
+        self.assertIn("(0 detik sebelumnya)", linked[1]["claim"])
+        # Sitasi yang sudah ada (CdemoHttp, frame 5) tidak boleh diduplikasi
+        self.assertEqual(len(linked[1]["citations"]), len(set(linked[1]["citations"])))

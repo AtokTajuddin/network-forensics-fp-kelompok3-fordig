@@ -284,7 +284,7 @@ class AgentTests(unittest.TestCase):
             http.return_value.getresponse.return_value = response
             result = run_triage(self.case, self.root / "api-mock")
             self.assertTrue(result["findings"][0]["verified"])
-            http.assert_called_once_with("127.0.0.1", 11434, timeout=20)
+            http.assert_called_once_with("127.0.0.1", 11434, timeout=45)
             method, path, body, _ = http.return_value.request.call_args.args
             self.assertEqual((method, path), ("POST", "/api/chat"))
             self.assertFalse(json.loads(body)["stream"])
@@ -430,3 +430,45 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(verify_candidate(self.tools, other)["verified"])
         for field in ("sha256", "domain"):
             self.assertFalse(verify_candidate(self.tools, {**other, field: self.citation[field]})["verified"])
+
+    @patch("nfp.agent.model.HTTPConnection")
+    def test_timeout_falls_back_to_small_model_and_env_overrides(self, http):
+        import os
+        from nfp.agent.model import _safe_row
+
+        reply = {"findings": [self.citation]}
+        http.return_value.getresponse.side_effect = [TimeoutError("slow 7b"), chat_response(reply)]
+        with patch.dict(os.environ, {"NFP_OLLAMA_TIMEOUT": "15", "NFP_OLLAMA_MODEL": "qwen2.5:7b"}):
+            result = run_triage(self.case, self.root / "timeout_fb", query="frame 5")
+        self.assertEqual(result["mode"], "local")
+        self.assertTrue(result["findings"][0]["verified"])
+        http.assert_called_with("127.0.0.1", 11434, timeout=15)
+        calls = [json.loads(c.args[2]) for c in http.return_value.request.call_args_list]
+        self.assertEqual([c["model"] for c in calls], ["qwen2.5:7b", "qwen2.5:1.5b"])
+        # Scalar zeek_uid di _safe_row (mis. dari http_objects) harus dipertahankan
+        self.assertEqual(_safe_row({"zeek_uid": "CdemoHttp", "filename": "evil.exe"}), {"zeek_uid": "CdemoHttp"})
+
+    def test_null_duration_and_query_hardening(self):
+        # conn.log dengan duration=None tidak boleh memicu TypeError
+        p = self.case / "zeek/conn.log"
+        rows = [json.loads(line) for line in p.read_text().splitlines()]
+        rows[1]["duration"] = None
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.assertTrue(CaseTools(self.case).lookup_packets(zeek_uid="CdemoDns")["frame_number"])
+
+        # Kueri dengan IP:port, tanggal ISO, ekstensi file, kata kunci baru, dan tanpa spam ditolak
+        for idx, (q, expected) in enumerate(
+            [
+                ("koneksi ke 198.51.100.20:443", ["A-03"]),
+                ("paket 5 pada 2026-12-01", ["A-01"]),
+                ("unduhan malware dropper.exe", ["A-01"]),
+                ("ringkasan semua serangan", ["A-01", "A-02", "A-03"]),
+            ]
+        ):
+            res = run_triage(self.case, self.root / f"qh_{idx}", query=q, ai_mode="off")
+            self.assertEqual([f["alert_id"] for f in res["findings"] if f["verified"]], expected, q)
+
+        # Kueri domain di mode off tidak boleh mengeluarkan spam TIDAK TERVERIFIKASI dari alert lain
+        dom_res = run_triage(self.case, self.root / "dom_clean", query="unduh.example", ai_mode="off")
+        self.assertEqual(len(dom_res["findings"]), 1)
+        self.assertTrue(dom_res["findings"][0]["verified"])

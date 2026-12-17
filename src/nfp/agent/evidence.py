@@ -102,7 +102,7 @@ def flow(conn):
 
 def span(conn):
     start = epoch(conn["ts"])
-    duration = float(conn.get("duration", 0))
+    duration = float(conn.get("duration") or 0)
     if not math.isfinite(duration) or duration < 0:
         raise ValueError("Durasi Zeek tidak valid.")
     # Zeek dan tshark dapat membulatkan waktu ke mikrodetik yang berbeda.

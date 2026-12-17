@@ -23,6 +23,21 @@ PROFILE_FIELDS = {
 }
 
 
+def _extend_unique(items, additions):
+    seen = set(items)
+    for val in additions:
+        if val not in seen:
+            items.append(val)
+            seen.add(val)
+
+
+def _fmt_seconds(delta):
+    rounded = round(float(delta), 6)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.6f}".rstrip("0").rstrip(".")
+
+
 def attach_profile(data, finding):
     """Tampilkan identitas hanya pada permintaan eksplisit dengan bukti paket sumber."""
     hosts = [h for h in data.hosts if h.get("ip") == finding["src"]]
@@ -43,7 +58,7 @@ def attach_profile(data, finding):
         if abs(epoch(packet["ts_utc"]) - epoch(finding["start_utc"])) > WINDOW:
             continue
         finding.setdefault("host_evidence", {})[key] = {"value": value, "frame_number": n}
-        finding["citations"].extend([value, f"frame {n}"])
+        _extend_unique(finding["citations"], [value, f"frame {n}"])
         finding["claim"] += f" {label} {value} (frame {n})."
 
 
@@ -70,7 +85,7 @@ def attach_targets(data, finding):
         finding["claim"] += (
             f" Indikator permintaan data meliputi {listing}. Keberhasilan transfer belum terbukti."
         )
-        finding["citations"].extend(f"frame {n}" for n in sorted(set(facts.values())))
+        _extend_unique(finding["citations"], [f"frame {n}" for n in sorted(set(facts.values()))])
 
 
 def _resolutions(data, f):
@@ -127,13 +142,15 @@ def chronological(findings, data=None):
             if previous is None:
                 continue
             delta = instant - epoch(previous["start_utc"])
-            if not 0 < delta <= WINDOW:
+            valid_delta = (0 <= delta <= WINDOW) if basis == "connection" else (0 < delta <= WINDOW)
+            if not valid_delta:
                 continue
             f["previous_alert_id"] = previous["alert_id"]
             f["relation"] = {"basis": basis, "elapsed_seconds": round(delta, 6)}
-            f["claim"] += f" {description} dengan {previous['alert_id']} ({delta:.6f} detik sebelumnya)."
-            f["citations"].extend(
-                [previous["alert_id"], previous["zeek_uid"], f"frame {previous['frame_number']}"]
+            f["claim"] += f" {description} dengan {previous['alert_id']} ({_fmt_seconds(delta)} detik sebelumnya)."
+            _extend_unique(
+                f["citations"],
+                [previous["alert_id"], previous["zeek_uid"], f"frame {previous['frame_number']}"],
             )
             break
         for basis, value, _ in keys:

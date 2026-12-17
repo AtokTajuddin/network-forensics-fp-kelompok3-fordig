@@ -1,24 +1,32 @@
 """Parse pertanyaan yang didukung. Model dan pencarian luring memakai batas yang sama."""
 
 import re
-from ipaddress import ip_address
 
 from .evidence import endpoint, epoch
 from .verifier import rejected, representative, verify_candidate
 
 KEYWORDS = {
-    "executable_download": r"unduh|download|payload|executable|berkas eksekusi",
+    "executable_download": r"unduh|download|payload|executable|berkas eksekusi|malware|dropper|eksekusi",
     "c2_beacon": r"beacon|\bc2\b|berkala|periodik|berulang|rutin",
-    "data_exfiltration": r"eksfil|exfil|kebocoran|data (?:leak|bocor|dicuri|keluar)|pencurian data",
+    "data_exfiltration": r"eksfil|exfil|kebocoran|data (?:leak|bocor|dicuri|keluar)|pencurian data|unggah|upload|\bpost\b",
     "dns_tunneling": r"\bdns\b|tunnel",
     "dns_query": r"\bdns\b|resolusi|pencarian domain",
-    "tls_anomaly": r"\b(?:tls|https)\b|sertifikat",
+    "tls_anomaly": r"\b(?:tls|https|ja4)\b|sertifikat",
     "tls_handshake": r"\b(?:tls|https)\b|sertifikat",
     "http_request": r"\bhttp\b|permintaan web",
     "external_tcp": r"\btcp\b",
 }
+FILE_EXTENSIONS = {
+    "exe", "dll", "ps1", "bat", "sh", "msi", "zip", "rar", "iso", "cab",
+    "jar", "lnk", "hta", "js", "jse", "pcap", "pcapng", "json", "log",
+    "pdf", "html", "sqlite", "txt", "yaml", "yml",
+}
 FRAME = re.compile(
     r"\b(?:frame(?:\.number)?|paket|bingkai)[ #:=]+(?:(?:nomor|no\.?|ke)[ #:\-]*)?(\d+)\b", re.IGNORECASE
+)
+FRAME_RANGE = re.compile(
+    r"\b(?:frame(?:\.number)?|paket|bingkai)[ #:=]+(?:(?:nomor|no\.?|ke)[ #:\-]*)?\d+\s*(?:dan|atau|,|-|sampai)\s*\d+",
+    re.IGNORECASE,
 )
 PROFILE = re.compile(
     r"\b(?:identitas|profil|akun|pengguna|username|hostname|mac|nama (?:host|komputer|perangkat))\b",
@@ -29,6 +37,7 @@ TARGETS = re.compile(
     r"\b(?:diincar|diminta|ditargetkan|sasaran data|target data|dicoba dicuri)\b", re.IGNORECASE
 )
 LAST = re.compile(r"\b(?:terakhir|terbaru|latest|last|paling akhir|paling baru)\b", re.IGNORECASE)
+TOKEN_RE = re.compile(r"\[[0-9a-fA-F:]+\](?::\d+)?|[\w.:-]+")
 
 
 def requested_frame(text):
@@ -38,15 +47,13 @@ def requested_frame(text):
 
 def _scope(tools, alerts, text):
     text = text.replace("[.]", ".")
-    tokens = [m[0].rstrip(".").casefold() for m in re.finditer(r"[\w.:-]+", text)]
+    tokens = [m[0].rstrip(".").casefold() for m in TOKEN_RE.finditer(text)]
     ids = {w for w in tokens if re.fullmatch(r"(?:a|alert|dns|tls|http|external)-\d+", w)}
     ids.update(a["alert_id"].casefold() for a in alerts if a["alert_id"].casefold() in tokens)
     constraints = {}
     frame = requested_frame(text)
     if frame is not None:
-        if len(FRAME.findall(text)) > 1 or re.search(
-            r"\d+\s*(?:dan|atau|,|-|sampai)\s*\d+", text, re.IGNORECASE
-        ):
+        if len(FRAME.findall(text)) > 1 or FRAME_RANGE.search(text):
             return [], {}, False
         constraints["frame_number"] = frame
     digest = re.search(r"\b[0-9a-fA-F]{64}\b", text)
@@ -59,13 +66,13 @@ def _scope(tools, alerts, text):
     hosts = {h["ip"] for h in tools.data.hosts if h.get("hostname") and h["hostname"].casefold() in tokens}
     ids.difference_update(names)
     target = {}
-    for match in re.finditer(r"[\w.:-]+", text):
+    for match in TOKEN_RE.finditer(text):
         word = match[0].rstrip(".").casefold()
         if word in names or word in ids or word == "frame.number":
             continue
         if word.count(".") == 3 or ":" in word:
             try:
-                ip = str(ip_address(word))
+                ip, _ = endpoint(word)
             except ValueError:
                 if re.fullmatch(r"[\d.]+", word):
                     return [], {}, False
@@ -87,6 +94,9 @@ def _scope(tools, alerts, text):
                     constraints["ip"] = ip
                 continue
         if re.fullmatch(r"[\w.-]+\.[a-z]{2,}", word):
+            ext = word.rsplit(".", 1)[-1]
+            if ext in FILE_EXTENSIONS:
+                continue
             if constraints.get("domain", word) != word:
                 return [], {}, False
             constraints["domain"] = word
@@ -109,7 +119,7 @@ def _scope(tools, alerts, text):
         or hosts
         or PROFILE.search(text)
         or re.search(
-            r"\b(alert|linimasa|timeline|ringkas|triase|temuan|kronologi|urutan|kejadian|aktivitas|koneksi|komunikasi)\b",
+            r"\b(alert|linimasa|timeline|ringkas|ringkasan|serangan|semua|triase|temuan|kronologi|urutan|kejadian|aktivitas|koneksi|komunikasi)\b",
             text,
             re.IGNORECASE,
         )
@@ -177,12 +187,22 @@ def answer(tools, alerts, query, selected=None):
                 item = rejected("Sitasi tidak sesuai dengan pertanyaan.")
             results.append(item)
         return results
+
+    # Pra-filter kueri domain/SHA-256 pada mode off agar alert yang tidak terkait tidak membanjiri daftar ditolak.
+    narrow_filter = bool(text) and ("domain" in constraints or "sha256" in constraints)
+    verified_results = []
+    rejected_results = []
     results = []
     for a in scoped:
         item = representative(tools, a, constraints)
         if not item["verified"]:
             item["alert_id"] = a["alert_id"]
+            rejected_results.append(item)
+        else:
+            verified_results.append(item)
         results.append(item)
         if single and item["verified"]:
             break
+    if narrow_filter and verified_results:
+        return verified_results
     return results
