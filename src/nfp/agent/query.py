@@ -184,7 +184,23 @@ def answer(tools, alerts, query, selected=None):
                 item["alert_id"] not in allowed
                 or any(item.get(k) != v for k, v in constraints.items() if k != "ip")
             ):
-                item = rejected("Sitasi tidak sesuai dengan pertanyaan.")
+                item = rejected(
+                    f"Klaim pada {item['alert_id']} (UID {item['zeek_uid']}, frame {item['frame_number']}) "
+                    f"ditolak: sitasi berada di luar cakupan pertanyaan yang diminta.",
+                    alert_id=item["alert_id"],
+                    zeek_uid=item["zeek_uid"],
+                    frame_number=item["frame_number"],
+                    mismatch={
+                        "checks_failed": ["scope_mismatch"],
+                        "candidate": {
+                            "alert_id": item["alert_id"],
+                            "zeek_uid": item["zeek_uid"],
+                            "frame_number": item["frame_number"],
+                        },
+                        "expected": {"allowed_alerts": ", ".join(sorted(allowed)[:5]) or "tidak ada"},
+                        "observed": {"alert_id": item["alert_id"]},
+                    },
+                )
             results.append(item)
         return results
 

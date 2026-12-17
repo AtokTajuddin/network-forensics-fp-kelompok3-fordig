@@ -472,3 +472,42 @@ class AgentTests(unittest.TestCase):
         dom_res = run_triage(self.case, self.root / "dom_clean", query="unduh.example", ai_mode="off")
         self.assertEqual(len(dom_res["findings"]), 1)
         self.assertTrue(dom_res["findings"][0]["verified"])
+
+    def test_detailed_rejection_diagnostics_and_schema_compliance(self):
+        import jsonschema
+
+        out = self.root / "diag_schema"
+        result = run_triage(self.case, out, ai_mode="off")
+        schema = json.loads(
+            (Path(__file__).resolve().parents[2] / "schemas" / "agent_findings.schema.json").read_text(encoding="utf-8")
+        )
+        jsonschema.validate(result, schema)
+
+        rej = next(f for f in result["findings"] if not f["verified"])
+        self.assertEqual(rej["alert_id"], "A-04")
+        self.assertEqual(rej["zeek_uid"], "CdemoHttp")
+        self.assertEqual(rej["frame_number"], 7)
+        self.assertIn("A-04", rej["reason"])
+        self.assertIn("CdemoHttp", rej["reason"])
+        self.assertIn("frame 7", rej["reason"])
+        self.assertIn("UDP 10.0.0.9:52000 -> 192.0.2.53:53", rej["reason"])
+        self.assertIn("packet_not_in_conn", rej["mismatch"]["checks_failed"])
+        self.assertIn("zeek_conn", rej["mismatch"]["expected"])
+        self.assertIn("packet_flow", rej["mismatch"]["observed"])
+
+        # Uji jalur penolakan spesifik lainnya & jaminan tidak membocorkan teks bebas LLM
+        bad_uid = verify_candidate(self.tools, {**self.citation, "zeek_uid": "Cfake"})
+        self.assertEqual(bad_uid["mismatch"]["checks_failed"], ["uid_not_in_alert"])
+        self.assertIn("CdemoHttp", bad_uid["reason"])
+
+        bad_frame = verify_candidate(self.tools, {**self.citation, "frame_number": 999})
+        self.assertEqual(bad_frame["mismatch"]["checks_failed"], ["frame_not_in_alert"])
+        self.assertIn("999", bad_frame["reason"])
+
+        bad_domain = verify_candidate(self.tools, {**self.citation, "domain": "palsu.example"})
+        self.assertEqual(bad_domain["mismatch"]["checks_failed"], ["domain_mismatch"])
+        self.assertIn("unduh.example", bad_domain["reason"])
+
+        bad_fmt = verify_candidate(self.tools, {**self.citation, "claim": "TEKS_INJEKSI_LLM_BEBAS"})
+        self.assertEqual(bad_fmt["mismatch"]["checks_failed"], ["format_invalid"])
+        self.assertNotIn("TEKS_INJEKSI_LLM_BEBAS", json.dumps(bad_fmt))
