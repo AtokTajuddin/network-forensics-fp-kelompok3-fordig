@@ -16,8 +16,10 @@ agent_findings.json  opsional (Lapisan 5b): diverifikasi terhadap custody.jsonl 
 import datetime as dt
 import ipaddress
 import json
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 from nfp.protect.chain import read_chain, sha256_file
 from nfp.protect.custody import LOG_NAME
@@ -29,6 +31,7 @@ REQUIRED = ("alert_id", "type", "severity", "src", "dst", "start_utc", "end_utc"
 TYPE_LABELS = {
     "c2_beacon": "Beacon C2",
     "dns_tunneling": "DNS tunneling",
+    "http_c2": "Komunikasi C2 / Staging HTTP",
     "data_exfiltration": "Eksfiltrasi data",
     "executable_download": "Unduhan berkas eksekusi",
     "tls_anomaly": "Anomali TLS",
@@ -60,10 +63,17 @@ class CaseData:
     agent_trace_sha256: str | None = None
     agent_handoff_verified: bool = False
     agent_handoff_error: str | None = None
+    traffic_stats: dict | None = None
+    defanged_iocs: list | None = None
+    azure_meta: dict | None = None
 
     def __post_init__(self):
         if self.http_objects is None:
             self.http_objects = []
+        if self.traffic_stats is None:
+            self.traffic_stats = {}
+        if self.defanged_iocs is None:
+            self.defanged_iocs = []
 
 
 def _normalize_manifest(raw: dict) -> dict:
@@ -113,6 +123,10 @@ def load_case(case_dir, evidence_dir=None):
     agent_findings, agent_meta = _load_agent_findings(
         case_dir, custody, integrity, chain_problems=chain_problems
     )
+    http_objects = _http_objects(case_dir)
+    azure_meta = _load_azure_meta(case_dir)
+    traffic_stats, zeek_cache = _load_traffic_stats(case_dir)
+    defanged_iocs = _collect_defanged_iocs(alerts, http_objects, zeek_cache, azure_meta)
     return CaseData(
         name=case_dir.name,
         manifest=manifest,
@@ -122,7 +136,7 @@ def load_case(case_dir, evidence_dir=None):
         custody=custody,
         agent_findings=agent_findings,
         integrity=integrity,
-        http_objects=_http_objects(case_dir),
+        http_objects=http_objects,
         agent_mode=agent_meta["mode"],
         agent_requested_mode=agent_meta["requested_mode"],
         agent_status=agent_meta["status"],
@@ -130,6 +144,9 @@ def load_case(case_dir, evidence_dir=None):
         agent_trace_sha256=agent_meta["trace_sha256"],
         agent_handoff_verified=agent_meta["handoff_verified"],
         agent_handoff_error=agent_meta["handoff_error"],
+        traffic_stats=traffic_stats,
+        defanged_iocs=defanged_iocs,
+        azure_meta=azure_meta,
     )
 
 
@@ -396,3 +413,377 @@ def wireshark_filter(frames):
             runs.append([f, f])
     parts = [str(a) if a == b else f"{a}, {b}" if b == a + 1 else f"{a}..{b}" for a, b in runs]
     return f"frame.number in {{{', '.join(parts)}}}" if parts else ""
+
+
+def defang_ip(value: str) -> str:
+    raw = host_ip(value).strip()
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw.replace(".", "[.]")
+    if addr.version == 6:
+        return str(addr).replace(":", "[:]")
+    return str(addr).replace(".", "[.]")
+
+
+def defang_domain(domain: str) -> str:
+    d = str(domain or "").strip().rstrip(".")
+    return d.replace(".", "[.]") if d else ""
+
+
+def defang_url(scheme: str, host: str, uri: str = "") -> str:
+    sc = "hxxps" if str(scheme or "").lower().startswith("https") else "hxxp"
+    h = str(host or "").strip()
+    h_def = h.replace(".", "[.]")
+    u = str(uri or "")
+    if u and not u.startswith("/"):
+        u = "/" + u
+    return f"{sc}://{h_def}{u}"
+
+
+def _read_jsonl_silent(path: Path, limit: int = 50000) -> list[dict]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    rows: list[dict] = []
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+                    if len(rows) >= limit:
+                        break
+    except OSError:
+        return []
+    return rows
+
+
+def _safe_int(val) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return 0
+        return max(0, int(float(val)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_traffic_stats(case_dir: Path) -> tuple[dict, dict[str, list[dict]]]:
+    """Kumpulkan profil lalu lintas & distribusi protokol (SANS FOR572) dari zeek/*.log."""
+    zeek_dir = case_dir / "zeek"
+    cache: dict[str, list[dict]] = {}
+    if not zeek_dir.is_dir():
+        return {"has_zeek": False}, cache
+
+    for stem in ("conn", "dns", "http", "ssl", "files"):
+        cache[stem] = _read_jsonl_silent(zeek_dir / f"{stem}.log")
+
+    conn = cache["conn"]
+    dns = cache["dns"]
+    http = cache["http"]
+    ssl = cache["ssl"]
+    files = cache["files"]
+    if not any((conn, dns, http, ssl, files)):
+        return {"has_zeek": False}, cache
+
+    proto_counts: Counter[str] = Counter()
+    service_counts: Counter[str] = Counter()
+    total_orig = 0
+    total_resp = 0
+    internal_stats: dict[str, dict] = {}
+    external_stats: dict[str, dict] = {}
+    ip_domains: dict[str, set[str]] = defaultdict(set)
+
+    for rec in ssl:
+        ip = host_ip(rec.get("id.resp_h") or "")
+        sni = str(rec.get("server_name") or "").strip().rstrip(".")
+        if ip and sni:
+            ip_domains[ip].add(sni)
+    for rec in http:
+        ip = host_ip(rec.get("id.resp_h") or "")
+        h = str(rec.get("host") or "").strip().split(":", 1)[0].rstrip(".")
+        if ip and h:
+            ip_domains[ip].add(h)
+    for rec in dns:
+        q = str(rec.get("query") or "").strip().rstrip(".")
+        ans = rec.get("answers")
+        if q and isinstance(ans, list):
+            for a in ans:
+                if isinstance(a, str):
+                    try:
+                        ip_domains[str(ipaddress.ip_address(a.strip()))].add(q)
+                    except ValueError:
+                        pass
+
+    for rec in conn:
+        proto = str(rec.get("proto") or "other").upper()
+        proto_counts[proto] += 1
+        svc = str(rec.get("service") or "").lower().strip()
+        if not svc:
+            dport = _safe_int(rec.get("id.resp_p"))
+            svc = {53: "dns", 80: "http", 443: "ssl/tls", 445: "smb", 123: "ntp", 22: "ssh", 8080: "http"}.get(
+                dport, proto.lower()
+            )
+        service_counts[svc.upper()] += 1
+
+        ob = _safe_int(rec.get("orig_bytes"))
+        rb = _safe_int(rec.get("resp_bytes"))
+        total_orig += ob
+        total_resp += rb
+
+        src = host_ip(rec.get("id.orig_h") or "")
+        dst = host_ip(rec.get("id.resp_h") or "")
+        if src:
+            bucket = internal_stats if _in_lan(src) else external_stats
+            st = bucket.setdefault(src, {"ip": src, "flows": 0, "bytes_out": 0, "bytes_in": 0})
+            st["flows"] += 1
+            st["bytes_out"] += ob
+            st["bytes_in"] += rb
+        if dst:
+            bucket = internal_stats if _in_lan(dst) else external_stats
+            st = bucket.setdefault(dst, {"ip": dst, "flows": 0, "bytes_out": 0, "bytes_in": 0})
+            st["flows"] += 1
+            st["bytes_out"] += rb
+            st["bytes_in"] += ob
+
+    top_internal = sorted(
+        internal_stats.values(),
+        key=lambda x: (-(x["bytes_out"] + x["bytes_in"]), -x["flows"], x["ip"]),
+    )[:8]
+    top_external = []
+    for item in sorted(
+        external_stats.values(),
+        key=lambda x: (-(x["bytes_out"] + x["bytes_in"]), -x["flows"], x["ip"]),
+    )[:8]:
+        entry = dict(item)
+        entry["domains"] = sorted(ip_domains.get(item["ip"], ()))[:3]
+        top_external.append(entry)
+
+    qtypes: Counter[str] = Counter(str(r.get("qtype_name") or "A").upper() for r in dns)
+    qdomains: Counter[str] = Counter(str(r.get("query") or "").strip().rstrip(".") for r in dns if r.get("query"))
+    http_methods: Counter[str] = Counter(str(r.get("method") or "GET").upper() for r in http)
+    http_hosts = sorted({str(r.get("host") or "").strip() for r in http if r.get("host")})[:12]
+    http_uas = sorted({str(r.get("user_agent") or "").strip() for r in http if r.get("user_agent")})[:8]
+
+    snis = sorted({str(r.get("server_name") or "").strip() for r in ssl if r.get("server_name")})[:12]
+    ja4s = sorted({str(r.get("ja4") or "").strip() for r in ssl if r.get("ja4")})[:12]
+    missing_sni = sum(1 for r in ssl if not str(r.get("server_name") or "").strip())
+    self_signed = sum(
+        1
+        for r in ssl
+        if "self signed" in str(r.get("validation_status") or "").lower()
+        or "self-signed" in str(r.get("validation_status") or "").lower()
+    )
+
+    stats = {
+        "has_zeek": True,
+        "log_counts": {k: len(v) for k, v in cache.items()},
+        "proto_counts": proto_counts.most_common(8),
+        "service_counts": service_counts.most_common(8),
+        "total_orig_bytes": total_orig,
+        "total_resp_bytes": total_resp,
+        "top_internal": top_internal,
+        "top_external": top_external,
+        "dns_summary": {
+            "total_queries": len(dns),
+            "unique_domains": len(qdomains),
+            "top_qtypes": qtypes.most_common(5),
+            "top_domains": qdomains.most_common(5),
+        },
+        "http_summary": {
+            "total_requests": len(http),
+            "methods": dict(http_methods),
+            "hosts": http_hosts,
+            "user_agents": http_uas,
+        },
+        "ssl_summary": {
+            "total_handshakes": len(ssl),
+            "snis": snis,
+            "ja4s": ja4s,
+            "missing_sni_count": missing_sni,
+            "self_signed_count": self_signed,
+        },
+    }
+    return stats, cache
+
+
+def _load_azure_meta(case_dir: Path) -> dict | None:
+    """Baca metadata STIX 2.1, RFC 3161 (.tsr), dan run.json bila kasus berasal dari Azure."""
+    search_dirs = [case_dir]
+    if (case_dir / "azure").is_dir():
+        search_dirs.insert(0, case_dir / "azure")
+    stix_files = sorted(p for d in search_dirs for p in d.glob("*.stix.json") if p.is_file())
+    tsr_files = sorted(p for d in search_dirs for p in d.glob("*.tsr") if p.is_file())
+    run_data = None
+    for d in search_dirs:
+        rp = d / "run.json"
+        if rp.is_file():
+            try:
+                parsed = json.loads(rp.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed, dict):
+                    run_data = parsed
+                    break
+            except (OSError, ValueError):
+                pass
+    if not (stix_files or tsr_files or run_data):
+        return None
+
+    stix_bundle_id = None
+    stix_count = 0
+    stix_by_type: dict[str, int] = {}
+    stix_indicators: list[str] = []
+    if stix_files:
+        try:
+            b = json.loads(stix_files[0].read_text(encoding="utf-8-sig"))
+            if isinstance(b, dict):
+                stix_bundle_id = b.get("id")
+                objs = b.get("objects") if isinstance(b.get("objects"), list) else []
+                stix_count = len(objs)
+                for o in objs:
+                    if isinstance(o, dict):
+                        t = str(o.get("type") or "unknown")
+                        stix_by_type[t] = stix_by_type.get(t, 0) + 1
+                        if t == "indicator" and o.get("id"):
+                            stix_indicators.append(str(o["id"]))
+        except (OSError, ValueError):
+            pass
+
+    return {
+        "has_stix": bool(stix_files),
+        "has_tsr": bool(tsr_files),
+        "stix_file": stix_files[0].name if stix_files else None,
+        "stix_bundle_id": stix_bundle_id,
+        "stix_object_count": stix_count,
+        "stix_by_type": stix_by_type,
+        "stix_indicator_ids": stix_indicators[:12],
+        "run_json": run_data,
+    }
+
+
+def _collect_defanged_iocs(
+    alerts: list[dict],
+    http_objects: list[dict],
+    zeek_cache: dict[str, list[dict]],
+    azure_meta: dict | None,
+) -> list[dict]:
+    """Kumpulkan IOC Atomic (ter-defang) dan Computed (SHA-256, JA4) terkait alert dan artefak."""
+    iocs: dict[tuple[str, str], dict] = {}
+    alert_uids: dict[str, list[str]] = defaultdict(list)
+    stix_ref = (azure_meta or {}).get("stix_bundle_id") or "-"
+
+    def add_ioc(category: str, ioc_type: str, value: str, context: str, finding_id: str) -> None:
+        val = str(value or "").strip()
+        if not val or len(val) > 220:
+            return
+        key = (ioc_type, val)
+        entry = iocs.get(key)
+        if entry is None:
+            iocs[key] = {
+                "category": category,
+                "type": ioc_type,
+                "value": val,
+                "context": context[:140],
+                "finding_ids": [finding_id] if finding_id else [],
+                "stix_ref": stix_ref,
+            }
+        else:
+            if finding_id and finding_id not in entry["finding_ids"]:
+                entry["finding_ids"].append(finding_id)
+
+    for a in alerts:
+        aid = a["alert_id"]
+        for u in a["zeek_uid"]:
+            alert_uids[str(u)].append(aid)
+
+        for raw_ep in (a["dst"], a["src"]):
+            ip = host_ip(raw_ep)
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if not _in_lan(ip) and not addr.is_loopback and not addr.is_link_local:
+                add_ioc(
+                    "Atomic",
+                    "IPv6" if addr.version == 6 else "IPv4",
+                    defang_ip(ip),
+                    f"Tujuan/indikator eksternal ({a['label']})",
+                    aid,
+                )
+
+        # Ekstrak SHA-256 atau JA4 yang tercatat pada alasan alert
+        for reason in a["reasons"]:
+            rtxt = str(reason)
+            for sha in re.findall(r"\b[a-fA-F0-9]{64}\b", rtxt):
+                add_ioc("Computed", "SHA-256", sha.lower(), f"Hash artefak ({a['label']})", aid)
+            for ja4 in re.findall(r"\b[tq][0-9a-z]{8,12}_[0-9a-f]{12}_[0-9a-f]{12}\b", rtxt):
+                add_ioc("Computed", "JA4", ja4, f"TLS JA4 ({a['label']})", aid)
+
+    # Kumpulkan domain, URL, JA4, dan SHA-256 dari log Zeek yang tertaut ke UID alert
+    for hrec in zeek_cache.get("http", []):
+        uid = str(hrec.get("uid") or "")
+        aids = alert_uids.get(uid)
+        if not aids:
+            continue
+        host_hdr = str(hrec.get("host") or "").strip().split(":", 1)[0].rstrip(".")
+        uri = str(hrec.get("uri") or "")
+        is_raw_ip = False
+        if host_hdr:
+            try:
+                ipaddress.ip_address(host_hdr)
+                is_raw_ip = True
+            except ValueError:
+                is_raw_ip = False
+        for aid in aids:
+            if host_hdr and not is_raw_ip:
+                add_ioc("Atomic", "Domain", defang_domain(host_hdr), "HTTP Host pada alert", aid)
+            if host_hdr and uri:
+                add_ioc("Atomic", "URL", defang_url("http", host_hdr, uri), "HTTP URI terkait alert", aid)
+
+    for srec in zeek_cache.get("ssl", []):
+        uid = str(srec.get("uid") or "")
+        aids = alert_uids.get(uid)
+        if not aids:
+            continue
+        sni = str(srec.get("server_name") or "").strip().rstrip(".")
+        ja4 = str(srec.get("ja4") or "").strip()
+        for aid in aids:
+            if sni:
+                add_ioc("Atomic", "Domain", defang_domain(sni), "TLS SNI pada alert", aid)
+            if ja4:
+                add_ioc("Computed", "JA4", ja4, "TLS JA4 pada alert", aid)
+
+    for drec in zeek_cache.get("dns", []):
+        uid = str(drec.get("uid") or "")
+        aids = alert_uids.get(uid)
+        if not aids:
+            continue
+        q = str(drec.get("query") or "").strip().rstrip(".")
+        if q:
+            for aid in aids:
+                add_ioc("Atomic", "Domain", defang_domain(q), "Kueri DNS terkait alert", aid)
+                if len(iocs) >= 60:
+                    break
+        if len(iocs) >= 60:
+            break
+
+    for obj in http_objects[:30]:
+        sha = str(obj.get("sha256") or "").strip().lower()
+        uid = str(obj.get("zeek_uid") or obj.get("uid") or "")
+        aids = alert_uids.get(uid) or []
+        fname = str(obj.get("filename") or obj.get("quarantine_file") or "-")
+        if sha and len(sha) == 64:
+            add_ioc(
+                "Computed",
+                "SHA-256",
+                sha,
+                f"Objek HTTP terkarantina ({fname})",
+                aids[0] if aids else "-",
+            )
+
+    order = {"Atomic": 0, "Computed": 1}
+    return sorted(iocs.values(), key=lambda x: (order.get(x["category"], 9), x["type"], x["value"]))[:60]

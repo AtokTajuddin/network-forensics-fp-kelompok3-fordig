@@ -284,6 +284,63 @@ class ReportTest(unittest.TestCase):
         self.assertIn("NIHIL", zero_raw)
         self.assertNotIn("Lapisan 5b", zero_raw)
 
+    def test_v3_google_sans_11_sections_mitre_matrix_and_defanged_iocs(self):
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+        from nfp.report import pdf as pdf_mod
+
+        self.assertEqual(pdf_mod.FONT_REG, "GoogleSans-Regular")
+        self.assertEqual(pdf_mod.FONT_BOLD, "GoogleSans-Bold")
+        self.assertEqual(pdf_mod.FONT_MONO, "GoogleSansCode-Regular")
+
+        cdir = make_case(self.root / "case_v3")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        run_triage(cdir, cdir, ai_mode="off", custody=log)
+
+        loaded = load_case(cdir)
+        self.assertTrue(loaded.traffic_stats.get("has_zeek"))
+        self.assertTrue(any("[.]" in i["value"] for i in loaded.defanged_iocs))
+
+        out_dir = self.root / "out_v3"
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_path = write_pdf(loaded, out_dir)
+            pdf_raw = pdf_path.read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+
+        # Google Sans ter-embed
+        self.assertIn("GoogleSans", pdf_raw)
+        self.assertIn("GoogleSansCode", pdf_raw)
+
+        # Seluruh 11 bagian utama + MITRE ATT&CK matrix + defanged IOC + Detection Engineering + tshark
+        import re
+
+        # Gabungkan fragmen literal PDF `(ATT) Tj (&) Tj (CK) Tj` dan baris ter-wrap `T*`
+        pdf_flat = re.sub(r"\)\s*Tj\s*\(", "", pdf_text)
+        pdf_flat = re.sub(r"\)\s*Tj\s+T\*\s*\(", " ", pdf_flat)
+        pdf_flat = re.sub(r"\s+", " ", pdf_flat)
+        for marker in (
+            "Kontrol Dokumen",
+            "Ringkasan Eksekutif & Matriks Tingkat Risiko",
+            "Matriks Penilaian Tingkat Risiko",
+            "Ruang Lingkup, Metodologi & Integritas Bukti",
+            "Siklus Serangan, Linimasa Insiden & Matriks MITRE ATT&CK",
+            "Matriks Taktik & Teknik MITRE ATT&CK",
+            "Profil Lalu Lintas Jaringan & Distribusi Protokol",
+            "Inventaris Host Terdampak & Artefak HTTP Terkarantina",
+            "Rincian Temuan Teknis, Packet Proof & Filter Reproduksi",
+            "Verifikasi tshark",
+            "Audit Triase AI & Transparansi Klaim Dikarantina (Lapisan 5b)",
+            "Rekomendasi Kontainmen, Remediasi & Detection Engineering",
+            "Lampiran A: Indicators of Compromise (IOC) Ter-defang",
+            "Lampiran B: Rantai Penguasaan Bukti (Chain of Custody RFC 3227)",
+            "Korelasi: sequence dengan A-01",
+            "T1105",
+            "[.]",
+        ):
+            self.assertIn(marker, pdf_flat, f"Missing expected V3 PDF marker: {marker}")
+
 
 if __name__ == "__main__":
     unittest.main()

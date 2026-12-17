@@ -12,6 +12,7 @@ from unittest import mock
 from nfp.azure_client import (
     DEFAULT_SUBSCRIPTION_ID,
     azure_status,
+    get_azure_workbench_telemetry,
     import_azure_case,
     list_azure_cases,
     login_azure_interactive,
@@ -203,6 +204,7 @@ class AzureClientAndWorkbenchTest(unittest.TestCase):
             f"kasus-1/{pcap_sha}/../escape.tsr": b"EVIL",
             f"kasus-1/{pcap_sha}/case-kasus-1.stix.json": stix_bytes,
             f"kasus-1/{pcap_sha}/run.json": run_bytes,
+            f"kasus-1/{pcap_sha}/run.log": b"[job-nfp] zeek+tshark completed ok\n",
         }
 
         def make_blob(name):
@@ -237,6 +239,8 @@ class AzureClientAndWorkbenchTest(unittest.TestCase):
         self.assertNotIn("..\\..\\evil.stix.json", res["downloaded"])
         # run.json tidak boleh tertimpa oleh unduhan PCAP; PCAP dialihkan ke evidence.pcap
         self.assertEqual((azure_dir / "run.json").read_bytes(), run_bytes)
+        self.assertIn("run.log", res["downloaded"])
+        self.assertIn("job-nfp", (azure_dir / "run.log").read_text(encoding="utf-8"))
         self.assertEqual(Path(res["pcap_path"]).name, "evidence.pcap")
         self.assertTrue(res["verification"]["valid"], res["verification"]["problems"])
 
@@ -338,6 +342,114 @@ class AzureClientAndWorkbenchTest(unittest.TestCase):
         _, kwargs = ev_cc.upload_blob.call_args
         self.assertIs(kwargs["overwrite"], False)
         self.assertEqual(kwargs["metadata"]["sha256"], sha256_file(pcap))
+
+    def test_get_azure_workbench_telemetry_parses_arm_and_redacts_logs(self):
+        fake_cred = mock.Mock()
+        fake_cred.get_token.return_value = mock.Mock(token="fake-arm-token")
+
+        def fake_arm_get(url: str, token: str, *, timeout: int = 10) -> dict:
+            self.assertEqual(token, "fake-arm-token")
+            if "/resources?" in url:
+                return {
+                    "value": [
+                        {"name": "job-nfp", "type": "Microsoft.App/jobs", "location": "southeastasia"},
+                        {"name": "wb-arya", "type": "Microsoft.ContainerInstance/containerGroups", "location": "southeastasia"},
+                    ]
+                }
+            if "/jobs/job-nfp/executions" in url:
+                return {
+                    "value": [
+                        {
+                            "name": "job-nfp-dcq2v",
+                            "properties": {
+                                "status": "Succeeded",
+                                "startTime": "2026-12-16T11:40:16+00:00",
+                                "endTime": "2026-12-16T11:40:52+00:00",
+                                "template": {"containers": [{"image": "ghcr.io/atoktajuddin/nfp:sha-4e646c9"}]},
+                            },
+                        }
+                    ]
+                }
+            if "/containerGroups?" in url:
+                return {"value": [{"name": "wb-arya"}, {"name": "wb-atha"}]}
+            if "/containers/workbench/logs" in url:
+                dummy_token = "tok_" + "0" * 12
+                dummy_acct_key = "A" * 12 + "=="
+                return {
+                    "content": (
+                        "watchdog started\n"
+                        f"Authorization: Bearer {dummy_token}\n"
+                        f"AccountKey={dummy_acct_key}\n"
+                        "session flushed ok\n"
+                    )
+                }
+            if "/containerGroups/wb-arya?" in url:
+                return {
+                    "location": "southeastasia",
+                    "properties": {
+                        "provisioningState": "Succeeded",
+                        "instanceView": {"state": "Succeeded"},
+                        "containers": [
+                            {
+                                "name": "workbench",
+                                "properties": {
+                                    "image": "ghcr.io/atoktajuddin/nfp-wb:latest",
+                                    "resources": {"requests": {"cpu": 1.0, "memoryInGB": 1.5}},
+                                    "instanceView": {
+                                        "restartCount": 0,
+                                        "currentState": {
+                                            "state": "Terminated",
+                                            "exitCode": 0,
+                                            "startTime": "2026-12-16T11:36:26Z",
+                                            "finishTime": "2026-12-16T11:50:00Z",
+                                        },
+                                    },
+                                },
+                            }
+                        ],
+                    },
+                }
+            if "/containerGroups/wb-" in url:
+                import urllib.error
+
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return {}
+
+        fake_rules = {
+            "detectors_loaded": True,
+            "detectors": {"c2_beacon": {"min_connections": 8}},
+            "ja4_loaded": True,
+            "ja4_count": 2,
+            "ja4_entries": [{"ja4": "t12d070700_4776054a6845_027b5f3961a7", "label": "Sliver"}],
+            "error": None,
+        }
+
+        with mock.patch(
+            "nfp.azure_client._build_credential",
+            return_value=(fake_cred, "cached_browser", "5027241036@student.its.ac.id", True),
+        ), mock.patch("nfp.azure_client._arm_get_json", side_effect=fake_arm_get), mock.patch(
+            "nfp.azure_client._fetch_active_blob_rules", return_value=fake_rules
+        ):
+            tel = get_azure_workbench_telemetry("stnfpkel3ev1212")
+
+        self.assertTrue(tel["connected"])
+        self.assertEqual(tel["username"], "5027241036@student.its.ac.id")
+        self.assertEqual(len(tel["resources"]), 2)
+        self.assertEqual(tel["job_executions"][0]["name"], "job-nfp-dcq2v")
+        self.assertEqual(tel["workbenches"][0]["name"], "wb-arya")
+        self.assertEqual(tel["workbenches"][0]["container_state"], "Terminated")
+        joined_logs = "\n".join(tel["workbench_logs"]["lines"])
+        self.assertIn("watchdog started", joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+        self.assertNotIn("tok_000000000000", joined_logs)
+        self.assertNotIn("AAAAAAAAAAAA==", joined_logs)
+        self.assertTrue(tel["active_rules"]["detectors_loaded"])
+
+        # Fail-safe ketika tidak ada kredensial
+        with mock.patch("nfp.azure_client._build_credential", side_effect=RuntimeError("Not logged in")):
+            off = get_azure_workbench_telemetry("stnfpkel3ev1212")
+        self.assertFalse(off["connected"])
+        self.assertIn("Not logged in", off["error"])
 
 
 if __name__ == "__main__":

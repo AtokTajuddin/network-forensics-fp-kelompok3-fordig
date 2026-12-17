@@ -5,11 +5,14 @@ jujur tanpa data palsu ketika SDK belum terpasang, kredensial belum login, atau 
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
 import shutil
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path, PurePosixPath
 
 from nfp.collect.collector import iter_capture_packets
@@ -22,11 +25,20 @@ DEFAULT_RESOURCE_GROUP_EVIDENCE = os.environ.get("NFP_RG_EVIDENCE", "rg-nfp-evid
 TOKEN_CACHE_NAME = "nfp-kelompok3-azure"
 AUTH_RECORD_PATH = Path.home() / ".nfp" / "azure_auth_record.json"
 STORAGE_SCOPE = "https://storage.azure.com/.default"
+ARM_SCOPE = "https://management.azure.com/.default"
+ARM_BASE_URL = "https://management.azure.com"
+WORKBENCH_NAMES = ("wb-arya", "wb-atha", "wb-nisrina", "wb-oscar")
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
 SAFE_BLOB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STRICT_CASE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-RESERVED_CASE_METADATA = {"run.json", "retrohunt.json", "observations.json"}
+RESERVED_CASE_METADATA = {"run.json", "run.log", "retrohunt.json", "observations.json"}
+_LOG_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|"
+    r"(?:AccountKey|SharedAccessKey|sig|sv|password|token|secret)\s*=\s*[^\s&;\"']+|"
+    r"eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,})",
+    re.IGNORECASE,
+)
 
 try:
     from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
@@ -676,3 +688,281 @@ def import_azure_case(
         "downloaded": downloaded,
         "verification": verification,
     }
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sanitize_log_lines(raw_text: str, max_lines: int = 60) -> list[str]:
+    """Potong tail log container dan redaksi pola token/kunci sensitif bila muncul."""
+    if not raw_text:
+        return []
+    out: list[str] = []
+    for line in raw_text.splitlines()[-max_lines:]:
+        cleaned = _LOG_SECRET_RE.sub("[REDACTED]", line.rstrip("\r\n"))
+        out.append(cleaned[:500])
+    return out
+
+
+def _arm_get_json(url: str, token: str, *, timeout: int = 10) -> dict:
+    """Panggil Azure ARM REST API menggunakan stdlib urllib.request dengan timeout ketat."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "nfp-forensics-client/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(2 * 1024 * 1024)
+    parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _fetch_active_blob_rules(acct: str, *, timeout: int = 8) -> dict:
+    """Ambil ringkasan konfigurasi detektor aktif di Blob cases/_config/."""
+    summary: dict = {
+        "detectors_loaded": False,
+        "detectors": None,
+        "ja4_loaded": False,
+        "ja4_count": 0,
+        "ja4_entries": [],
+        "error": None,
+    }
+    try:
+        svc = _blob_service(acct, timeout=timeout)
+        cases_cc = svc.get_container_client("cases")
+        try:
+            raw_det = cases_cc.download_blob("_config/detectors.json").readall()
+            det = json.loads(raw_det.decode("utf-8-sig"))
+            if isinstance(det, dict):
+                summary["detectors_loaded"] = True
+                summary["detectors"] = det
+        except Exception:
+            pass
+        try:
+            raw_ja4 = cases_cc.download_blob("_config/ja4_watchlist.json").readall()
+            wl = json.loads(raw_ja4.decode("utf-8-sig"))
+            if isinstance(wl, list):
+                summary["ja4_loaded"] = True
+                summary["ja4_count"] = len(wl)
+                summary["ja4_entries"] = [
+                    {
+                        "ja4": str(item.get("ja4") or ""),
+                        "label": str(item.get("label") or item.get("name") or item.get("family") or ""),
+                    }
+                    for item in wl[:12]
+                    if isinstance(item, dict) and item.get("ja4")
+                ]
+            elif isinstance(wl, dict):
+                summary["ja4_loaded"] = True
+                summary["ja4_count"] = len(wl)
+                summary["ja4_entries"] = [
+                    {"ja4": str(k), "label": str(v)} for k, v in list(wl.items())[:12]
+                ]
+        except Exception:
+            pass
+    except Exception as exc:
+        msg = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        summary["error"] = f"{type(exc).__name__}: {msg[:200]}"
+    return summary
+
+
+def get_azure_workbench_telemetry(account: str | None = None, *, timeout: int = 10) -> dict:
+    """Ambil telemetri nyata Azure ARM (rg-nfp-app, job-nfp, wb-*, log wb-arya) dan rule aktif Blob."""
+    acct = (account or DEFAULT_STORAGE_ACCOUNT).strip()
+    sub = DEFAULT_SUBSCRIPTION_ID
+    rg_app = DEFAULT_RESOURCE_GROUP_APP
+    rgs = _default_resource_groups()
+    _, cached_user = _load_cached_auth_record()
+
+    result: dict = {
+        "connected": False,
+        "storage_account": acct,
+        "subscription_id": sub,
+        "resource_groups": rgs,
+        "username": cached_user,
+        "auth_source": "none",
+        "resources": [],
+        "job_executions": [],
+        "workbenches": [],
+        "workbench_logs": {
+            "container_group": "wb-arya",
+            "container": "workbench",
+            "lines": [],
+            "line_count": 0,
+            "error": None,
+        },
+        "active_rules": {
+            "detectors_loaded": False,
+            "detectors": None,
+            "ja4_loaded": False,
+            "ja4_count": 0,
+            "ja4_entries": [],
+            "error": None,
+        },
+        "checked_utc": _utc_now_iso(),
+        "error": None,
+    }
+
+    if not AZURE_SDK_INSTALLED:
+        result["error"] = "azure-storage-blob atau azure-identity belum terpasang"
+        return result
+
+    try:
+        cred, auth_source, user, _ = _build_credential()
+        result["auth_source"] = auth_source
+        if user:
+            result["username"] = user
+        tok = cred.get_token(ARM_SCOPE)
+        access_token = tok.token
+    except Exception as exc:
+        msg = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        result["error"] = f"{type(exc).__name__}: {msg[:240]}"
+        return result
+
+    errors: list[str] = []
+    arm_ok = False
+    base_rg = f"{ARM_BASE_URL}/subscriptions/{sub}/resourceGroups/{rg_app}"
+
+    # 1. Daftar resource di rg-nfp-app
+    try:
+        data = _arm_get_json(f"{base_rg}/resources?api-version=2021-04-01", access_token, timeout=timeout)
+        arm_ok = True
+        for item in data.get("value") or []:
+            if not isinstance(item, dict):
+                continue
+            result["resources"].append(
+                {
+                    "name": str(item.get("name") or ""),
+                    "type": str(item.get("type") or ""),
+                    "location": str(item.get("location") or ""),
+                }
+            )
+        result["resources"].sort(key=lambda x: (x["type"], x["name"]))
+    except Exception as exc:
+        errors.append(f"resources: {type(exc).__name__}: {str(exc)[:160]}")
+
+    # 2. Riwayat eksekusi Container Apps Job `job-nfp`
+    try:
+        data = _arm_get_json(
+            f"{base_rg}/providers/Microsoft.App/jobs/job-nfp/executions?api-version=2024-03-01",
+            access_token,
+            timeout=timeout,
+        )
+        arm_ok = True
+        execs = []
+        for item in data.get("value") or []:
+            if not isinstance(item, dict):
+                continue
+            props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+            tpl = props.get("template") if isinstance(props.get("template"), dict) else {}
+            containers = tpl.get("containers") if isinstance(tpl.get("containers"), list) else []
+            image = str(containers[0].get("image") or "") if containers and isinstance(containers[0], dict) else ""
+            execs.append(
+                {
+                    "name": str(item.get("name") or ""),
+                    "status": str(props.get("status") or "Unknown"),
+                    "start_time": props.get("startTime"),
+                    "end_time": props.get("endTime"),
+                    "image": image,
+                }
+            )
+        execs.sort(key=lambda x: str(x.get("start_time") or ""), reverse=True)
+        result["job_executions"] = execs[:15]
+    except Exception as exc:
+        errors.append(f"job-nfp: {type(exc).__name__}: {str(exc)[:160]}")
+
+    # 3. Status 4 workbench ACI (wb-arya, wb-atha, wb-nisrina, wb-oscar)
+    wb_names: list[str] = list(WORKBENCH_NAMES)
+    try:
+        cg_list = _arm_get_json(
+            f"{base_rg}/providers/Microsoft.ContainerInstance/containerGroups?api-version=2023-05-01",
+            access_token,
+            timeout=timeout,
+        )
+        arm_ok = True
+        for item in cg_list.get("value") or []:
+            if isinstance(item, dict):
+                nm = str(item.get("name") or "")
+                if nm.startswith("wb-") and nm not in wb_names:
+                    wb_names.append(nm)
+    except Exception as exc:
+        errors.append(f"containerGroups: {type(exc).__name__}: {str(exc)[:160]}")
+
+    workbenches = []
+    for wb_name in wb_names:
+        try:
+            cg = _arm_get_json(
+                f"{base_rg}/providers/Microsoft.ContainerInstance/containerGroups/{wb_name}?api-version=2023-05-01",
+                access_token,
+                timeout=timeout,
+            )
+            arm_ok = True
+            props = cg.get("properties") if isinstance(cg.get("properties"), dict) else {}
+            inst = props.get("instanceView") if isinstance(props.get("instanceView"), dict) else {}
+            containers = props.get("containers") if isinstance(props.get("containers"), list) else []
+            c0 = containers[0] if containers and isinstance(containers[0], dict) else {}
+            c0_props = c0.get("properties") if isinstance(c0.get("properties"), dict) else {}
+            c0_iv = c0_props.get("instanceView") if isinstance(c0_props.get("instanceView"), dict) else {}
+            cur_state = c0_iv.get("currentState") if isinstance(c0_iv.get("currentState"), dict) else {}
+            prev_state = c0_iv.get("previousState") if isinstance(c0_iv.get("previousState"), dict) else {}
+            state_src = cur_state if cur_state else prev_state
+            res_req = (c0_props.get("resources") or {}).get("requests") or {}
+            workbenches.append(
+                {
+                    "name": wb_name,
+                    "member": wb_name.removeprefix("wb-"),
+                    "location": str(cg.get("location") or ""),
+                    "provisioning_state": str(props.get("provisioningState") or "Unknown"),
+                    "group_state": str(inst.get("state") or state_src.get("state") or "Unknown"),
+                    "container_name": str(c0.get("name") or "workbench"),
+                    "container_state": str(state_src.get("state") or "Unknown"),
+                    "exit_code": state_src.get("exitCode"),
+                    "start_time": state_src.get("startTime"),
+                    "finish_time": state_src.get("finishTime"),
+                    "restart_count": c0_iv.get("restartCount", 0),
+                    "image": str(c0_props.get("image") or ""),
+                    "cpu": res_req.get("cpu"),
+                    "memory_gb": res_req.get("memoryInGB"),
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            errors.append(f"{wb_name}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"{wb_name}: {type(exc).__name__}: {str(exc)[:120]}")
+    result["workbenches"] = workbenches
+
+    # 4. Tail log container wb-arya (maks 60 baris)
+    arya_wb = next((w for w in workbenches if w["name"] == "wb-arya"), None)
+    cname = (arya_wb or {}).get("container_name") or "workbench"
+    result["workbench_logs"]["container"] = cname
+    try:
+        log_data = _arm_get_json(
+            f"{base_rg}/providers/Microsoft.ContainerInstance/containerGroups/wb-arya/containers/{cname}/logs"
+            f"?api-version=2023-05-01&tail=60",
+            access_token,
+            timeout=timeout,
+        )
+        lines = _sanitize_log_lines(str(log_data.get("content") or ""), max_lines=60)
+        result["workbench_logs"]["lines"] = lines
+        result["workbench_logs"]["line_count"] = len(lines)
+    except urllib.error.HTTPError as exc:
+        result["workbench_logs"]["error"] = f"HTTP {exc.code} (container mungkin sedang berhenti/idle)"
+    except Exception as exc:
+        result["workbench_logs"]["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    # 5. Konfigurasi rule aktif pada Blob cases/_config/
+    result["active_rules"] = _fetch_active_blob_rules(acct, timeout=min(timeout, 8))
+
+    result["connected"] = arm_ok
+    if errors and not arm_ok:
+        result["error"] = "; ".join(errors[:3])
+    elif errors:
+        result["error"] = "; ".join(errors[:3])
+    return result
