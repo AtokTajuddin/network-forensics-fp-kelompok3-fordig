@@ -7,12 +7,16 @@ import hashlib
 import importlib.util
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import webbrowser
 from contextlib import closing
@@ -1528,6 +1532,891 @@ def _run_real_pcap_job(
         jobs.fail(job_id, str(exc))
 
 
+ALLOWED_WORKBENCHES: tuple[str, ...] = ("wb-arya", "wb-atha", "wb-nisrina", "wb-oscar")
+TERMINAL_SESSION_ID_RE = re.compile(r"^[a-f0-9]{8,64}$")
+LOCAL_NFP_ACTIONS: frozenset[str] = frozenset({
+    "full_audit",
+    "verify_case",
+    "azure_status",
+    "azure_list",
+    "triage_case",
+    "eval_synthetic",
+    "validate_rules",
+    "run_demo",
+})
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WS_URI_SCRUB_RE = re.compile(r"wss?://[^\s'\"<>]+", re.IGNORECASE)
+_BEARER_SCRUB_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_JWT_SCRUB_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_KV_SECRET_SCRUB_RE = re.compile(
+    r"\b(AccountKey|SharedAccessKey|sig|sv|password|token|secret)\s*=\s*[^\s&;\"']+",
+    re.IGNORECASE,
+)
+
+
+def _clean_terminal_text(raw: str, secrets_set: set[str] | None = None) -> str:
+    """Strip unsafe ANSI/control sequences and redact any server-side PTY or cloud secrets."""
+    if not raw:
+        return ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_ESC_RE.sub("", text)
+    text = _CTRL_CHAR_RE.sub("", text)
+    text = _WS_URI_SCRUB_RE.sub("[REDACTED_WS_URI]", text)
+    text = _BEARER_SCRUB_RE.sub("Bearer [REDACTED]", text)
+    text = _JWT_SCRUB_RE.sub("[REDACTED_JWT]", text)
+    text = _KV_SECRET_SCRUB_RE.sub(r"\1=[REDACTED]", text)
+    if secrets_set:
+        for secret in secrets_set:
+            if secret:
+                text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _classify_terminal_line(line: str, default_kind: str = "stdout") -> str:
+    s = line.strip()
+    if not s:
+        return default_kind
+    if s.startswith("$ ") or s.startswith("wb-arya$"):
+        return "cmd"
+    if s.startswith("[OK]") or "LULUS" in s or "PASS" in s or "Succeeded" in s:
+        return "ok"
+    if s.startswith("[AZURE]"):
+        return "azure"
+    if s.startswith("[ERR]") or "GAGAL" in s or "FAIL" in s or "Error" in s or "Traceback" in s:
+        return "err"
+    if s.startswith("[INFO]") or s.startswith("[NFP]") or s.startswith("==="):
+        return "info"
+    return default_kind
+
+
+class _TerminalSession:
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        mode: str,
+        case_id: str | None,
+        workbench: str,
+    ) -> None:
+        self.session_id = session_id
+        self.mode = mode
+        self.case_id = case_id
+        self.workbench = workbench
+        self.status = "starting"
+        self.created_utc = _utc_now()
+        self.last_activity = time.monotonic()
+        self.interactive = mode in ("local_nfp", "azure_wb")
+        self.history: list[dict[str, Any]] = []
+        self.subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen[str] | None = None
+        self.ws: Any = None
+        self.ws_send_lock = threading.Lock()
+        self.cmd_lock = threading.Lock()
+        self.secrets: set[str] = set()
+
+    def public_dict(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "session_id": self.session_id,
+                "mode": self.mode,
+                "status": self.status,
+                "case_id": self.case_id,
+                "workbench": self.workbench,
+                "created_utc": self.created_utc,
+                "interactive": self.interactive,
+            }
+
+    def emit(self, event_type: str, data: dict[str, Any]) -> None:
+        with self.lock:
+            self.last_activity = time.monotonic()
+            if event_type == "chunk":
+                raw_text = str(data.get("text") or "")
+                cleaned = _clean_terminal_text(raw_text, self.secrets)
+                if not cleaned:
+                    return
+                payload = {
+                    "text": cleaned,
+                    "kind": str(data.get("kind") or _classify_terminal_line(cleaned)),
+                    "ts": _utc_now(),
+                }
+                self.history.append(payload)
+                if len(self.history) > 500:
+                    self.history = self.history[-500:]
+            else:
+                payload = dict(data)
+            envelope = {"event": event_type, "data": payload}
+            for sub in list(self.subscribers):
+                try:
+                    sub.put_nowait(envelope)
+                except queue.Full:
+                    pass
+
+    def set_status(self, new_status: str, detail: str | None = None) -> None:
+        with self.lock:
+            if self.stop_event.is_set() and new_status not in ("closed", "done", "error"):
+                return
+            self.status = new_status
+            self.last_activity = time.monotonic()
+        payload: dict[str, Any] = {"status": new_status}
+        if detail:
+            payload["detail"] = _clean_terminal_text(detail, self.secrets)
+        self.emit("status", payload)
+
+    def subscribe(self) -> tuple[list[dict[str, Any]], str, queue.Queue[dict[str, Any]]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=400)
+        with self.lock:
+            snap = list(self.history)
+            cur_status = self.status
+            self.subscribers.append(q)
+        return snap, cur_status, q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self.lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+    def close(self) -> None:
+        self.stop_event.set()
+        proc = self.proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            self.proc = None
+        ws = self.ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            self.ws = None
+        with self.lock:
+            was_closed = self.status in ("closed", "done", "error")
+            if not was_closed:
+                self.status = "closed"
+        self.emit("done", {"status": self.status})
+
+
+class TerminalSessionManager:
+    """Thread-safe manager for live local_nfp, cloud_logs, and Azure ACI PTY terminal sessions."""
+
+    MAX_SESSIONS = 4
+    IDLE_TTL_SECONDS = 600.0
+
+    def __init__(self, *, cases_dir: Path, storage_account: str) -> None:
+        self.cases_dir = Path(cases_dir).resolve()
+        self.storage_account = storage_account
+        self._lock = threading.Lock()
+        self._sessions: dict[str, _TerminalSession] = {}
+
+    def _prune_locked(self) -> None:
+        now = time.monotonic()
+        stale: list[str] = []
+        for sid, sess in self._sessions.items():
+            if sess.status in ("closed", "done", "error") and (now - sess.last_activity) > 60.0:
+                stale.append(sid)
+            elif (now - sess.last_activity) > self.IDLE_TTL_SECONDS:
+                sess.close()
+                stale.append(sid)
+        for sid in stale:
+            self._sessions.pop(sid, None)
+
+    def _active_count_locked(self) -> int:
+        return sum(1 for s in self._sessions.values() if s.status not in ("closed", "done", "error"))
+
+    def get(self, session_id: str) -> _TerminalSession | None:
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            sess.close()
+
+    def start_session(
+        self,
+        *,
+        mode: str,
+        case_id: str | None = None,
+        action: str = "full_audit",
+        workbench: str = "wb-arya",
+        ai_mode: str = "off",
+        auto_start: bool = True,
+        auto_commands: bool = True,
+        one_shot: bool = False,
+    ) -> dict[str, Any]:
+        if mode not in ("local_nfp", "cloud_logs", "azure_wb"):
+            raise ValueError("Mode terminal harus 'local_nfp', 'cloud_logs', atau 'azure_wb'.")
+        if mode == "local_nfp" and action not in LOCAL_NFP_ACTIONS:
+            raise ValueError(f"Aksi local_nfp tidak diizinkan: {action!r}.")
+        if mode == "azure_wb" and workbench not in ALLOWED_WORKBENCHES:
+            raise ValueError(f"Nama workbench tidak diizinkan: {workbench!r}.")
+        if case_id and (not CASE_ID_RE.match(case_id) or ".." in case_id):
+            raise ValueError("case_id tidak valid.")
+        if ai_mode not in ("local", "off"):
+            ai_mode = "off"
+
+        with self._lock:
+            self._prune_locked()
+            # Evict finished sessions first if map grows large
+            if len(self._sessions) >= self.MAX_SESSIONS * 2:
+                finished = sorted(
+                    (s for s in self._sessions.values() if s.status in ("closed", "done", "error")),
+                    key=lambda s: s.last_activity,
+                )
+                for old in finished[: len(finished) // 2 + 1]:
+                    self._sessions.pop(old.session_id, None)
+            if self._active_count_locked() >= self.MAX_SESSIONS:
+                raise OverflowError("Batas 4 sesi terminal aktif tercapai. Tutup salah satu sesi terlebih dahulu.")
+            sid = secrets.token_hex(12)
+            sess = _TerminalSession(
+                session_id=sid,
+                mode=mode,
+                case_id=case_id,
+                workbench=workbench,
+            )
+            self._sessions[sid] = sess
+
+        if mode == "local_nfp":
+            t = threading.Thread(
+                target=self._run_local_nfp_worker,
+                args=(sess, action, ai_mode, one_shot),
+                daemon=True,
+            )
+        elif mode == "cloud_logs":
+            t = threading.Thread(
+                target=self._run_cloud_logs_worker,
+                args=(sess,),
+                daemon=True,
+            )
+        else:
+            t = threading.Thread(
+                target=self._run_azure_wb_worker,
+                args=(sess, auto_start, auto_commands),
+                daemon=True,
+            )
+        t.start()
+        return sess.public_dict()
+
+    def _build_local_commands(
+        self,
+        action: str,
+        case_id: str | None,
+        ai_mode: str,
+    ) -> list[tuple[str, list[str]]]:
+        py = sys.executable
+        case_dir = resolve_case_dir(self.cases_dir, case_id) if case_id else None
+        if case_dir is None:
+            cases = discover_cases(self.cases_dir)
+            if cases:
+                first_id = next(iter(cases))
+                case_dir = cases[first_id]
+        rules_script = WORKSPACE_ROOT / ".github" / "scripts" / "validate_rules.py"
+        rules_dir = WORKSPACE_ROOT / "rules"
+        eval_script = WORKSPACE_ROOT / "tests" / "eval" / "evaluate.py"
+
+        cmds: list[tuple[str, list[str]]] = []
+        if action == "azure_status":
+            cmds.append(("python -m nfp azure status", [py, "-m", "nfp", "azure", "status"]))
+        elif action == "azure_list":
+            cmds.append(("python -m nfp azure list", [py, "-m", "nfp", "azure", "list"]))
+        elif action == "verify_case":
+            if case_dir is not None:
+                cmds.append((f"python -m nfp verify --case {case_dir.name}", [py, "-m", "nfp", "verify", "--case", str(case_dir)]))
+            else:
+                cmds.append(("python -m nfp --help", [py, "-m", "nfp", "--help"]))
+        elif action == "triage_case":
+            if case_dir is not None:
+                ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                out_dir = (self.cases_dir / f"triage-{ts}-{secrets.token_hex(3)}").resolve()
+                cmds.append((
+                    f"python -m nfp triage --case {case_dir.name} --ai-mode {ai_mode}",
+                    [py, "-m", "nfp", "triage", "--case", str(case_dir), "--out", str(out_dir), "--ai-mode", ai_mode],
+                ))
+        elif action == "validate_rules":
+            if rules_script.is_file() and rules_dir.is_dir():
+                cmds.append(("python .github/scripts/validate_rules.py rules", [py, str(rules_script), str(rules_dir)]))
+        elif action in ("eval_synthetic", "run_demo"):
+            if eval_script.is_file():
+                cmds.append(("python tests/eval/evaluate.py --synthetic", [py, str(eval_script), "--synthetic"]))
+            if action == "run_demo" and case_dir is not None:
+                cmds.append((f"python -m nfp verify --case {case_dir.name}", [py, "-m", "nfp", "verify", "--case", str(case_dir)]))
+        elif action == "full_audit":
+            cmds.append(("python -m nfp azure status", [py, "-m", "nfp", "azure", "status"]))
+            if case_dir is not None:
+                cmds.append((f"python -m nfp verify --case {case_dir.name}", [py, "-m", "nfp", "verify", "--case", str(case_dir)]))
+            if rules_script.is_file() and rules_dir.is_dir():
+                cmds.append(("python .github/scripts/validate_rules.py rules", [py, str(rules_script), str(rules_dir)]))
+            if eval_script.is_file():
+                cmds.append(("python tests/eval/evaluate.py --synthetic", [py, str(eval_script), "--synthetic"]))
+        return cmds
+
+    def _exec_local_batch(self, sess: _TerminalSession, cmds: list[tuple[str, list[str]]]) -> None:
+        env = dict(os.environ)
+        src_path = str(WORKSPACE_ROOT / "src")
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_path}{os.pathsep}{prev_pp}" if prev_pp else src_path
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        if not cmds:
+            sess.emit("chunk", {"text": "[INFO] Tidak ada kasus/skrip tersedia untuk perintah ini.\n", "kind": "info"})
+            return
+
+        for label, argv in cmds:
+            if sess.stop_event.is_set():
+                break
+            sess.emit("chunk", {"text": f"$ {label}\n", "kind": "cmd"})
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(WORKSPACE_ROOT),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                sess.proc = proc
+                try:
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if sess.stop_event.is_set():
+                            break
+                        sess.emit("chunk", {"text": line, "kind": _classify_terminal_line(line)})
+                    rc = proc.wait(timeout=30)
+                finally:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                    sess.proc = None
+                if rc == 0:
+                    sess.emit("chunk", {"text": "[OK] Selesai (exit code 0)\n\n", "kind": "ok"})
+                else:
+                    sess.emit("chunk", {"text": f"[ERR] Keluar dengan kode {rc}\n\n", "kind": "err"})
+            except Exception as exc:
+                sess.proc = None
+                sess.emit("chunk", {"text": f"[ERR] Gagal menjalankan perintah: {exc}\n\n", "kind": "err"})
+
+    def _run_local_nfp_worker(
+        self,
+        sess: _TerminalSession,
+        action: str,
+        ai_mode: str,
+        one_shot: bool,
+    ) -> None:
+        sess.set_status("running", f"Menjalankan {action}")
+        sess.emit(
+            "chunk",
+            {
+                "text": f"[NFP] Terminal Pipeline Lokal aktif (aksi: {action}). Ketik 'help' untuk daftar perintah aman.\n",
+                "kind": "info",
+            },
+        )
+        cmds = self._build_local_commands(action, sess.case_id, ai_mode)
+        with sess.cmd_lock:
+            self._exec_local_batch(sess, cmds)
+        if sess.stop_event.is_set() or one_shot:
+            sess.set_status("done", "Selesai")
+            sess.emit("done", {"status": "done"})
+        else:
+            sess.set_status("ready", "Siap menerima perintah allowlisted")
+
+    def _run_cloud_logs_worker(self, sess: _TerminalSession) -> None:
+        sess.set_status("running", "Memuat telemetri & log live Azure")
+        sess.emit(
+            "chunk",
+            {
+                "text": f"[AZURE] Menghubungi ARM & Blob Storage ({self.storage_account}, biaya komputasi $0)...\n",
+                "kind": "azure",
+            },
+        )
+        try:
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+            tel_fn = getattr(azure_mod, "get_azure_workbench_telemetry", None)
+        except ImportError:
+            tel_fn = None
+
+        if tel_fn is not None:
+            try:
+                tel = tel_fn(self.storage_account)
+            except Exception as exc:
+                tel = {"connected": False, "error": str(exc)}
+        else:
+            tel = {"connected": False, "error": "get_azure_workbench_telemetry belum tersedia."}
+
+        if isinstance(tel, dict) and tel.get("connected"):
+            user = tel.get("username") or "Entra ID"
+            sess.emit(
+                "chunk",
+                {"text": f"[OK] Terhubung ke rg-nfp-app sebagai {user}\n\n", "kind": "ok"},
+            )
+            execs = tel.get("job_executions") or []
+            sess.emit("chunk", {"text": "=== Riwayat Eksekusi Container Apps Job (job-nfp) ===\n", "kind": "info"})
+            if execs:
+                for ex in execs[:10]:
+                    line = (
+                        f"  {ex.get('name', '-'):24s}  status={ex.get('status', '-'):10s}  "
+                        f"start={ex.get('start_time') or '-'}\n"
+                    )
+                    sess.emit("chunk", {"text": line, "kind": _classify_terminal_line(line)})
+            else:
+                sess.emit("chunk", {"text": "  (belum ada eksekusi job-nfp)\n", "kind": "stdout"})
+
+            wbs = tel.get("workbenches") or []
+            sess.emit("chunk", {"text": "\n=== Status 4 Workbench Tim ACI (rg-nfp-app) ===\n", "kind": "info"})
+            for wb in wbs:
+                st = wb.get("group_state") or wb.get("container_state") or "Unknown"
+                line = f"  {wb.get('name', '-'):14s}  state={st:12s}  loc={wb.get('location', '-')}\n"
+                sess.emit("chunk", {"text": line, "kind": _classify_terminal_line(line)})
+
+            wb_logs = tel.get("workbench_logs") or {}
+            log_lines = wb_logs.get("lines") if isinstance(wb_logs, dict) else (wb_logs if isinstance(wb_logs, list) else [])
+            if log_lines:
+                sess.emit(
+                    "chunk",
+                    {"text": f"\n=== Tail Log Container wb-arya ({len(log_lines)} baris) ===\n", "kind": "azure"},
+                )
+                for ln in log_lines:
+                    if sess.stop_event.is_set():
+                        break
+                    sess.emit("chunk", {"text": str(ln) + "\n", "kind": _classify_terminal_line(str(ln))})
+            elif isinstance(wb_logs, dict) and wb_logs.get("error"):
+                sess.emit("chunk", {"text": f"[INFO] Log wb-arya: {wb_logs['error']}\n", "kind": "info"})
+        else:
+            err_msg = (tel or {}).get("error") if isinstance(tel, dict) else "Tidak terhubung"
+            sess.emit(
+                "chunk",
+                {"text": f"[INFO] Telemetri live Azure ARM luring: {err_msg}\n", "kind": "info"},
+            )
+
+        # Also stream active case's real azure/run.log or custody/alerts tail
+        case_dir = resolve_case_dir(self.cases_dir, sess.case_id) if sess.case_id else None
+        if case_dir is not None and not sess.stop_event.is_set():
+            run_log = case_dir / "azure" / "run.log"
+            if run_log.is_file() and not run_log.is_symlink():
+                sess.emit(
+                    "chunk",
+                    {"text": f"\n=== Log Worker Kasus {sess.case_id} (azure/run.log) ===\n", "kind": "azure"},
+                )
+                try:
+                    lines = run_log.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+                    for ln in lines:
+                        sess.emit("chunk", {"text": ln + "\n", "kind": _classify_terminal_line(ln)})
+                except OSError as exc:
+                    sess.emit("chunk", {"text": f"[ERR] Gagal membaca azure/run.log: {exc}\n", "kind": "err"})
+            else:
+                sess.emit(
+                    "chunk",
+                    {"text": f"\n=== Ringkasan Kasus Lokal Aktif ({sess.case_id}) ===\n", "kind": "info"},
+                )
+                cust_log = case_dir / LOG_NAME
+                if cust_log.is_file():
+                    entries, _, _ = read_chain(cust_log.read_bytes())
+                    for entry in entries[-12:]:
+                        sess.emit(
+                            "chunk",
+                            {
+                                "text": f"  [{entry.get('action', '-')}] module={entry.get('module', '-')} hash={str(entry.get('entry_hash', ''))[:16]}...\n",
+                                "kind": "stdout",
+                            },
+                        )
+
+        sess.set_status("done", "Stream log cloud selesai")
+        sess.emit("done", {"status": "done"})
+
+    def _run_azure_wb_worker(
+        self,
+        sess: _TerminalSession,
+        auto_start: bool,
+        auto_commands: bool,
+    ) -> None:
+        wb = sess.workbench
+        sess.set_status("starting", f"Memeriksa status {wb}")
+        sess.emit("chunk", {"text": f"[AZURE] Memeriksa container group {wb} di rg-nfp-app...\n", "kind": "azure"})
+        try:
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+        except ImportError:
+            sess.emit("chunk", {"text": "[ERR] Modul nfp.azure_client tidak tersedia.\n", "kind": "err"})
+            sess.set_status("error", "azure_client tidak tersedia")
+            sess.emit("done", {"status": "error"})
+            return
+
+        get_state_fn = getattr(azure_mod, "get_workbench_state", None)
+        start_fn = getattr(azure_mod, "start_azure_workbench", None)
+        exec_fn = getattr(azure_mod, "request_azure_workbench_exec", None)
+
+        if exec_fn is None:
+            sess.emit(
+                "chunk",
+                {"text": "[ERR] Fungsi request_azure_workbench_exec belum tersedia pada nfp.azure_client.\n", "kind": "err"},
+            )
+            sess.set_status("error", "exec helper belum tersedia")
+            sess.emit("done", {"status": "error"})
+            return
+
+        def _probe_state() -> tuple[str, str, bool]:
+            if get_state_fn is not None:
+                info = get_state_fn(wb)
+                if isinstance(info, dict):
+                    g = str(info.get("group_state") or info.get("state") or "Unknown")
+                    c = str(info.get("container_state") or "Unknown")
+                    return g, c, (g.lower() == "running" and c.lower() == "running")
+                s = str(info or "Unknown")
+                return s, s, (s.lower() == "running")
+            tel_fn = getattr(azure_mod, "get_azure_workbench_telemetry", None)
+            if tel_fn is not None:
+                tel = tel_fn(self.storage_account)
+                for item in (tel.get("workbenches") or []):
+                    if item.get("name") == wb:
+                        g = str(item.get("group_state") or "Unknown")
+                        c = str(item.get("container_state") or "Unknown")
+                        return g, c, (g.lower() == "running" and c.lower() == "running")
+            return "Unknown", "Unknown", False
+
+        try:
+            group_st, container_st, is_ready = _probe_state()
+            sess.emit(
+                "chunk",
+                {"text": f"[AZURE] Status awal {wb}: group={group_st}, container={container_st}\n", "kind": "azure"},
+            )
+            if not is_ready:
+                if not auto_start:
+                    sess.emit(
+                        "chunk",
+                        {
+                            "text": (
+                                f"[INFO] Container {wb} belum siap (group={group_st}, container={container_st}). "
+                                f"Klik 'Start / Connect {wb}' untuk menyalakan ACI dan membuka shell /bin/bash.\n"
+                            ),
+                            "kind": "info",
+                        },
+                    )
+                    sess.set_status("closed", f"{wb} berhenti (group={group_st}, container={container_st})")
+                    sess.emit("done", {"status": "closed"})
+                    return
+                needs_arm_start = (
+                    group_st.lower() != "running"
+                    or container_st.lower() in ("terminated", "stopped", "succeeded", "failed", "unknown")
+                )
+                if needs_arm_start:
+                    if start_fn is None:
+                        sess.emit("chunk", {"text": "[ERR] Fungsi start_azure_workbench belum tersedia.\n", "kind": "err"})
+                        sess.set_status("error", "start helper tidak tersedia")
+                        sess.emit("done", {"status": "error"})
+                        return
+                    sess.emit("chunk", {"text": f"[AZURE] Mengirim perintah ARM start ke {wb}...\n", "kind": "azure"})
+                    start_fn(wb)
+                deadline = time.monotonic() + 150.0
+                started_at = time.monotonic()
+                while time.monotonic() < deadline and not sess.stop_event.is_set():
+                    if sess.stop_event.wait(3.0):
+                        break
+                    group_st, container_st, is_ready = _probe_state()
+                    elapsed = int(time.monotonic() - started_at)
+                    sess.emit(
+                        "chunk",
+                        {
+                            "text": f"[AZURE] Menunggu {wb} siap: group={group_st}, container={container_st} ({elapsed} dtk)\n",
+                            "kind": "azure",
+                        },
+                    )
+                    if is_ready:
+                        break
+                if not is_ready:
+                    if sess.stop_event.is_set():
+                        sess.set_status("closed", "Dibatalkan saat menunggu ACI siap")
+                        sess.emit("done", {"status": "closed"})
+                        return
+                    sess.emit(
+                        "chunk",
+                        {
+                            "text": f"[ERR] Timeout menunggu {wb} siap (terakhir: group={group_st}, container={container_st}).\n",
+                            "kind": "err",
+                        },
+                    )
+                    sess.set_status("error", "timeout booting ACI")
+                    sess.emit("done", {"status": "error"})
+                    return
+        except Exception as exc:
+            sess.emit("chunk", {"text": f"[ERR] Gagal memeriksa/menyalakan {wb}: {exc}\n", "kind": "err"})
+            sess.set_status("error", str(exc))
+            sess.emit("done", {"status": "error"})
+            return
+
+        try:
+            from websockets.sync.client import connect as ws_connect  # type: ignore[import-not-found]
+        except ImportError:
+            sess.emit("chunk", {"text": "[ERR] Paket Python 'websockets' belum terpasang.\n", "kind": "err"})
+            sess.set_status("error", "websockets tidak terpasang")
+            sess.emit("done", {"status": "error"})
+            return
+
+        max_attempts = 4
+        last_error: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            if sess.stop_event.is_set():
+                break
+            try:
+                sess.emit(
+                    "chunk",
+                    {
+                        "text": f"[AZURE] Membuka sesi exec PTY /bin/bash ke {wb} (percobaan {attempt}/{max_attempts}, kredensial WS hanya di server)...\n",
+                        "kind": "azure",
+                    },
+                )
+                exec_info = exec_fn(wb, command="/bin/bash", rows=24, cols=120)
+                ws_uri = str(exec_info.get("webSocketUri") or "")
+                password = str(exec_info.get("password") or "")
+                if not ws_uri or not password:
+                    raise RuntimeError("Azure ARM tidak mengembalikan webSocketUri/password yang valid.")
+                sess.secrets.add(ws_uri)
+                sess.secrets.add(password)
+            except Exception as exc:
+                last_error = _clean_terminal_text(str(exc), sess.secrets)
+                if attempt < max_attempts and not sess.stop_event.is_set():
+                    sess.emit(
+                        "chunk",
+                        {
+                            "text": f"[AZURE] Permintaan exec belum siap ({last_error}), mencoba ulang dalam 4 dtk...\n",
+                            "kind": "azure",
+                        },
+                    )
+                    sess.stop_event.wait(4.0)
+                    continue
+                sess.emit("chunk", {"text": f"[ERR] Gagal menyiapkan koneksi {wb}: {last_error}\n", "kind": "err"})
+                sess.set_status("error", last_error)
+                sess.emit("done", {"status": "error"})
+                return
+
+            bytes_received = 0
+            close_exc: Exception | None = None
+            try:
+                with ws_connect(ws_uri, open_timeout=15, close_timeout=5) as ws:
+                    sess.ws = ws
+                    # Azure ACI exec expects password as TEXT frame (opcode 0x1), then STDIN as BINARY frame (opcode 0x2).
+                    with sess.ws_send_lock:
+                        ws.send(password)
+                    sess.set_status("connected", f"Terhubung PTY /bin/bash pada {wb}")
+                    sess.emit(
+                        "chunk",
+                        {"text": f"[OK] Terhubung langsung ke PTY /bin/bash pada {wb}@rg-nfp-app!\n", "kind": "ok"},
+                    )
+
+                    if auto_commands and not sess.stop_event.is_set():
+                        if not sess.stop_event.wait(0.8):
+                            auto_cmd_bytes = b"wb status; wb cases; zeek --version; tshark --version | head -n 2\n"
+                            with sess.ws_send_lock:
+                                ws.send(auto_cmd_bytes)
+
+                    while not sess.stop_event.is_set():
+                        try:
+                            msg = ws.recv(timeout=1.0)
+                        except TimeoutError:
+                            continue
+                        except Exception as recv_exc:
+                            close_exc = recv_exc
+                            break
+                        if msg is None:
+                            break
+                        if isinstance(msg, bytes):
+                            bytes_received += len(msg)
+                            text = msg.decode("utf-8", errors="replace")
+                        else:
+                            raw_s = str(msg)
+                            bytes_received += len(raw_s.encode("utf-8", errors="replace"))
+                            text = raw_s
+                        if text:
+                            sess.emit("chunk", {"text": text, "kind": _classify_terminal_line(text)})
+            except Exception as conn_exc:
+                close_exc = conn_exc
+            finally:
+                sess.ws = None
+
+            if sess.stop_event.is_set():
+                break
+
+            is_normal_close = close_exc is None or type(close_exc).__name__ == "ConnectionClosedOK"
+            if bytes_received == 0 and attempt < max_attempts:
+                reason = _clean_terminal_text(str(close_exc), sess.secrets) if close_exc else "0 byte diterima"
+                sess.emit(
+                    "chunk",
+                    {
+                        "text": f"[AZURE] PTY tertutup sebelum output muncul ({reason}); mencoba ulang dalam 4 dtk ({attempt}/{max_attempts})...\n",
+                        "kind": "azure",
+                    },
+                )
+                sess.stop_event.wait(4.0)
+                continue
+
+            if not is_normal_close and close_exc is not None:
+                clean_err = _clean_terminal_text(str(close_exc), sess.secrets)
+                sess.emit("chunk", {"text": f"[ERR] Koneksi PTY terputus: {clean_err}\n", "kind": "err"})
+                sess.set_status("error", clean_err)
+                sess.emit("done", {"status": "error"})
+                return
+            break
+
+        if sess.status not in ("closed", "done", "error"):
+            sess.set_status("closed", "Sesi PTY selesai")
+        sess.emit("done", {"status": sess.status})
+
+    def send_input(self, session_id: str, data: str) -> dict[str, Any]:
+        sess = self.get(session_id)
+        if sess is None:
+            raise KeyError("Sesi terminal tidak ditemukan.")
+        if sess.stop_event.is_set() or sess.status in ("closed", "done", "error"):
+            raise RuntimeError("Sesi terminal sudah ditutup. Mulai sesi baru terlebih dahulu.")
+        if len(data) > 4096:
+            raise ValueError("Input terminal terlalu panjang (maks 4096 karakter).")
+
+        if sess.mode == "azure_wb":
+            ws = sess.ws
+            if ws is None:
+                raise RuntimeError("PTY Azure Workbench belum tersambung penuh.")
+            payload = data if data.endswith("\n") else (data + "\n")
+            with sess.ws_send_lock:
+                ws.send(payload.encode("utf-8"))
+            return {"accepted": True, "mode": "azure_wb"}
+
+        if sess.mode == "local_nfp":
+            cmd_text = data.strip()
+            if not cmd_text:
+                return {"accepted": True, "mode": "local_nfp"}
+            # Strict allowlist against arbitrary command execution on local host
+            if any(bad in cmd_text for bad in (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")):
+                sess.emit(
+                    "chunk",
+                    {
+                        "text": "[ERR] Operator shell tidak diizinkan pada terminal lokal. Ketik 'help' untuk daftar perintah aman.\n",
+                        "kind": "err",
+                    },
+                )
+                return {"accepted": False, "rejected": True, "mode": "local_nfp"}
+
+            lower = re.sub(r"\s+", " ", cmd_text.lower())
+            if lower == "help":
+                sess.emit(
+                    "chunk",
+                    {
+                        "text": (
+                            "[INFO] Perintah aman terminal lokal:\n"
+                            "  nfp azure status  - Cek autentikasi Entra ID & storage account\n"
+                            "  nfp azure list    - Daftar kasus di container Azure Blob\n"
+                            "  nfp verify        - Verifikasi rantai SHA-256 RFC 3227 kasus aktif\n"
+                            "  nfp triage        - Jalankan triase Lapisan 5b (read-only)\n"
+                            "  validate rules    - Validasi skema rules/detectors.json\n"
+                            "  eval synthetic    - Evaluasi F1 detektor sintetis\n"
+                            "  audit             - Jalankan rangkaian audit penuh otomatis\n"
+                        ),
+                        "kind": "info",
+                    },
+                )
+                return {"accepted": True, "mode": "local_nfp"}
+
+            action_map = {
+                "nfp azure status": "azure_status",
+                "azure status": "azure_status",
+                "nfp azure list": "azure_list",
+                "azure list": "azure_list",
+                "nfp verify": "verify_case",
+                "verify": "verify_case",
+                "nfp triage": "triage_case",
+                "triage": "triage_case",
+                "validate rules": "validate_rules",
+                "eval": "eval_synthetic",
+                "eval synthetic": "eval_synthetic",
+                "audit": "full_audit",
+                "full audit": "full_audit",
+            }
+            mapped = action_map.get(lower)
+            if mapped is None:
+                sess.emit(
+                    "chunk",
+                    {
+                        "text": (
+                            f"[ERR] Perintah '{cmd_text}' ditolak oleh allowlist terminal lokal. "
+                            "Ketik 'help' untuk daftar perintah aman, atau gunakan tab Azure Workbench (wb-arya) untuk bash container terisolasi.\n"
+                        ),
+                        "kind": "err",
+                    },
+                )
+                return {"accepted": False, "rejected": True, "mode": "local_nfp"}
+
+            def _run_follow_up() -> None:
+                with sess.cmd_lock:
+                    if sess.stop_event.is_set():
+                        return
+                    sess.set_status("running", f"Menjalankan {mapped}")
+                    cmds = self._build_local_commands(mapped, sess.case_id, "off")
+                    self._exec_local_batch(sess, cmds)
+                    if not sess.stop_event.is_set():
+                        sess.set_status("ready", "Siap menerima perintah allowlisted")
+
+            threading.Thread(target=_run_follow_up, daemon=True).start()
+            return {"accepted": True, "action": mapped, "mode": "local_nfp"}
+
+        raise ValueError("Mode cloud_logs bersifat read-only.")
+
+    def stop_session(self, session_id: str | None, *, stop_azure_aci: bool = False, workbench: str = "wb-arya") -> dict[str, Any]:
+        target_wb = workbench if workbench in ALLOWED_WORKBENCHES else "wb-arya"
+        stopped_session = False
+        if session_id:
+            sess = self.get(session_id)
+            if sess is not None:
+                target_wb = sess.workbench
+                if stop_azure_aci and sess.mode == "azure_wb" and sess.ws is not None:
+                    try:
+                        with sess.ws_send_lock:
+                            sess.ws.send(b"wb stop\n")
+                    except Exception:
+                        pass
+                sess.close()
+                stopped_session = True
+
+        aci_result: dict[str, Any] | None = None
+        if stop_azure_aci:
+            try:
+                import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+                stop_fn = getattr(azure_mod, "stop_azure_workbench", None)
+                if stop_fn is not None:
+                    aci_result = stop_fn(target_wb)
+                else:
+                    aci_result = {"stopped": False, "error": "stop_azure_workbench belum tersedia."}
+            except Exception as exc:
+                aci_result = {"stopped": False, "error": str(exc)}
+
+        return {
+            "stopped": stopped_session,
+            "stop_azure_aci": stop_azure_aci,
+            "workbench": target_wb,
+            "aci_result": aci_result,
+        }
+
+
 class NFPWebServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -1543,7 +2432,17 @@ class NFPWebServer(ThreadingHTTPServer):
         self.cases_dir.mkdir(parents=True, exist_ok=True)
         self.storage_account = storage_account
         self.job_manager = JobManager()
+        self.terminal_manager = TerminalSessionManager(
+            cases_dir=self.cases_dir,
+            storage_account=storage_account,
+        )
         super().__init__(server_address, NFPRequestHandler)
+
+    def server_close(self) -> None:
+        try:
+            self.terminal_manager.close_all()
+        finally:
+            super().server_close()
 
     @property
     def url(self) -> str:
@@ -1715,6 +2614,12 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
             self._handle_azure_workbench()
             return
 
+        if raw_path == "/api/terminal/stream":
+            qs = urllib.parse.parse_qs(parsed.query)
+            sid = (qs.get("session_id") or [""])[0].strip()
+            self._handle_terminal_stream(sid)
+            return
+
         if raw_path.startswith("/api/jobs/"):
             job_id = raw_path[len("/api/jobs/") :]
             if not re.fullmatch(r"[a-f0-9]{8,64}", job_id):
@@ -1775,6 +2680,18 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
 
         if raw_path == "/api/azure/upload":
             self._handle_azure_upload()
+            return
+
+        if raw_path == "/api/terminal/start":
+            self._handle_terminal_start()
+            return
+
+        if raw_path == "/api/terminal/input":
+            self._handle_terminal_input()
+            return
+
+        if raw_path == "/api/terminal/stop":
+            self._handle_terminal_stop()
             return
 
         parts = [p for p in raw_path.split("/") if p]
@@ -2628,6 +3545,149 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
         finally:
             if staging_tmp is not None:
                 staging_tmp.cleanup()
+
+    def _handle_terminal_start(self) -> None:
+        try:
+            body = self._read_json_body()
+        except _UnsupportedMediaTypeError as exc:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+            return
+        except (ValueError, OverflowError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        mode = str(body.get("mode") or "local_nfp").strip().lower()
+        case_id = str(body.get("case_id") or "").strip() or None
+        action = str(body.get("action") or "full_audit").strip().lower()
+        workbench = str(body.get("workbench") or "wb-arya").strip().lower()
+        ai_mode = str(body.get("ai_mode") or "off").strip().lower()
+        auto_start = bool(body.get("auto_start", True))
+        auto_commands = bool(body.get("auto_commands", True))
+        one_shot = bool(body.get("one_shot", False))
+
+        try:
+            info = self.server.terminal_manager.start_session(
+                mode=mode,
+                case_id=case_id,
+                action=action,
+                workbench=workbench,
+                ai_mode=ai_mode,
+                auto_start=auto_start,
+                auto_commands=auto_commands,
+                one_shot=one_shot,
+            )
+        except OverflowError as exc:
+            self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, str(exc))
+            return
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+        self._send_json(HTTPStatus.OK, info)
+
+    def _handle_terminal_stream(self, session_id: str) -> None:
+        if not session_id or not TERMINAL_SESSION_ID_RE.fullmatch(session_id):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "session_id terminal tidak valid.")
+            return
+        sess = self.server.terminal_manager.get(session_id)
+        if sess is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Sesi terminal tidak ditemukan.")
+            return
+
+        history, cur_status, sub_q = sess.subscribe()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Content-Security-Policy", STUDIO_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.close_connection = True
+        self.end_headers()
+
+        def _write_sse(ev_name: str, payload: dict[str, Any]) -> None:
+            raw = f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(raw)
+            self.wfile.flush()
+
+        try:
+            for item in history:
+                _write_sse("chunk", item)
+            _write_sse("status", {"status": cur_status})
+            if cur_status in ("closed", "done", "error"):
+                _write_sse("done", {"status": cur_status})
+                return
+
+            while True:
+                try:
+                    msg = sub_q.get(timeout=0.5 if sess.stop_event.is_set() else 15.0)
+                except queue.Empty:
+                    if sess.stop_event.is_set() or sess.status in ("closed", "done", "error"):
+                        _write_sse("done", {"status": sess.status})
+                        break
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    continue
+                ev_name = str(msg.get("event") or "chunk")
+                ev_data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+                _write_sse(ev_name, ev_data)
+                if ev_name == "done":
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            sess.unsubscribe(sub_q)
+
+    def _handle_terminal_input(self) -> None:
+        try:
+            body = self._read_json_body()
+        except _UnsupportedMediaTypeError as exc:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+            return
+        except (ValueError, OverflowError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        session_id = str(body.get("session_id") or "").strip()
+        if not session_id or not TERMINAL_SESSION_ID_RE.fullmatch(session_id):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "session_id terminal tidak valid.")
+            return
+        data = str(body.get("data") or "")
+        try:
+            res = self.server.terminal_manager.send_input(session_id, data)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
+        except (ValueError, RuntimeError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+        self._send_json(HTTPStatus.OK, res)
+
+    def _handle_terminal_stop(self) -> None:
+        try:
+            body = self._read_json_body()
+        except _UnsupportedMediaTypeError as exc:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+            return
+        except (ValueError, OverflowError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        session_id = str(body.get("session_id") or "").strip() or None
+        if session_id is not None and not TERMINAL_SESSION_ID_RE.fullmatch(session_id):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "session_id terminal tidak valid.")
+            return
+        stop_azure_aci = bool(body.get("stop_azure_aci", False))
+        workbench = str(body.get("workbench") or "wb-arya").strip().lower()
+        if workbench not in ALLOWED_WORKBENCHES:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Nama workbench tidak valid.")
+            return
+
+        res = self.server.terminal_manager.stop_session(
+            session_id,
+            stop_azure_aci=stop_azure_aci,
+            workbench=workbench,
+        )
+        self._send_json(HTTPStatus.OK, res)
 
 
 def create_server(

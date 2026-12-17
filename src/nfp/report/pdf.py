@@ -650,7 +650,7 @@ def _sec_executive_summary(case, kicker: str) -> list:
         _section_header(
             kicker,
             "Ringkasan Eksekutif & Matriks Tingkat Risiko",
-            "Ikhtisar Bottom Line Up Front (BLUF) untuk pimpinan, penguji, dan tim respons insiden.",
+            "Ikhtisar Bottom Line Up Front (BLUF) untuk pimpinan dan tim respons insiden.",
         ),
         Spacer(1, 8),
     ]

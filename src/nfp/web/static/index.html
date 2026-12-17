@@ -12,7 +12,7 @@
 
   <div class="outer-frame">
     <div class="studio-board">
-      <!-- CARDIOLOGY SCULPTURAL HEADER: CURVED FOLDER TAB + CHARCOAL PILL SHELF -->
+      <!-- TOP NAVIGATION HEADER: CURVED FOLDER TAB + PILL SHELF -->
       <header class="cardio-header">
         <div class="cardio-folder-tab">
           <div class="brand-lockup">
@@ -32,8 +32,8 @@
             </select>
           </div>
 
-          <svg class="folder-swoop" viewBox="0 0 42 56" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M 0 0 L 8 0 C 24 0, 22 56, 42 56 L 0 56 Z" fill="#E5E6DF"/>
+          <svg class="folder-swoop" viewBox="0 0 64 68" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0,0 L18,0 C34,0 32,68 64,68 L0,68 Z" fill="#E5E6DF"/>
           </svg>
         </div>
 
@@ -75,6 +75,12 @@
                 <span id="pill-azure-text">Azure: memeriksa...</span>
               </button>
             </div>
+            <button type="button" class="runtime-pill terminal-toggle-pill" id="btn-toggle-terminal" aria-expanded="false" aria-controls="vscode-terminal-drawer" title="Buka atau tutup Terminal Live (Pipeline &amp; Azure Workbench)">
+              <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M4.5 6.5L8.5 10L4.5 13.5M10.5 13.5H15.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Terminal</span>
+            </button>
             <button type="button" class="btn-icon-shelf" id="btn-top-refresh" aria-label="Segarkan data studio" title="Segarkan data">
               <svg class="icon-sm" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M19.5 12A7.5 7.5 0 1 1 17.3 6.7M19.5 4.5V8.5H15.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -93,11 +99,11 @@
           <span>Tampilan read-only dari artefak nyata Kelompok 3. Jalankan <code>python -m nfp web</code> di lokal untuk analisis PCAP baru, Ollama lokal, dan koneksi live Azure.</span>
         </div>
 
-        <!-- VIEW 1: ALUR PIPELINE (CARDIOLOGY VITALS + MILESTONES + CANVAS + DUAL INSPECTOR + SCRUBBER) -->
+        <!-- VIEW 1: ALUR PIPELINE (SUMMARY VITALS + STEP RAIL + CANVAS + DUAL INSPECTOR + SCRUBBER) -->
         <section id="view-pipeline" class="studio-view" aria-labelledby="pipeline-heading">
           <h2 id="pipeline-heading" class="sr-only">Alur Pipeline Forensik</h2>
 
-          <!-- Cardiology Case Identity + Big Typographic Vitals + Live Sparkline -->
+          <!-- Case Identity + Key Metrics + Forensic Activity Sparkline -->
           <div class="vitals-band" id="case-summary-strip" aria-label="Ringkasan vital kasus forensik aktif">
             <div class="case-identity-card">
               <span class="logo-circle logo-circle-md">
@@ -133,7 +139,7 @@
               </div>
             </div>
 
-            <!-- Cardiology Blood-Pressure-Inspired Real Activity Sparkline -->
+            <!-- Forensic Activity Sparkline -->
             <div class="sparkline-card" id="vitals-sparkline-card" aria-label="Kurva distribusi kejadian kasus aktif">
               <div class="sparkline-head">
                 <span class="sparkline-title">Dinamika Alert UTC</span>
@@ -146,7 +152,7 @@
             </div>
           </div>
 
-          <!-- Cardiology Acid-Lime 4-Step Milestone Rail -->
+          <!-- Pipeline 4-Step Guided Rail -->
           <nav class="guided-steps-bar" aria-label="Panduan 4 langkah investigasi forensik">
             <button type="button" class="guided-step" id="gstep-1" data-step="1">
               <span class="gstep-num">1</span>
@@ -211,7 +217,7 @@
                 </div>
 
                 <div class="canvas-world" id="canvas-world" data-zoom="100">
-                  <!-- Slide-4 Architectural Zone Containers -->
+                  <!-- Pipeline Architectural Zone Containers -->
                   <div class="canvas-zone zone-evidence" aria-hidden="true">
                     <span class="zone-label">Bukti &amp; Ekstraksi (M1 ke M3)</span>
                   </div>
@@ -225,7 +231,7 @@
                     <span class="zone-label">Integritas RFC 3227 &amp; Azure Cloud Vault</span>
                   </div>
 
-                  <svg class="canvas-wires" id="canvas-wires" viewBox="0 0 1280 565" aria-hidden="true"></svg>
+                  <svg class="canvas-wires" id="canvas-wires" viewBox="0 0 1320 580" aria-hidden="true"></svg>
 
                   <button type="button" class="flow-node" data-node="collect" data-owner="Atha" id="node-collect">
                     <span class="node-port port-right" data-port="right" aria-hidden="true"></span>
@@ -419,7 +425,7 @@
             </aside>
           </div>
 
-          <!-- CARDIOLOGY BOTTOM FLOATING TIMELINE SCRUBBER -->
+          <!-- BOTTOM FLOATING TIMELINE SCRUBBER -->
           <div class="scrubber-bar" aria-label="Penggeser linimasa UTC kasus aktif">
             <div class="scrubber-meta">
               <span class="scrubber-label">Linimasa UTC</span>
@@ -731,8 +737,16 @@
     </button>
   </nav>
 
-  <!-- PERSISTENT FLOATING AI FORENSIC ASSISTANT (ALL VIEWS) -->
-  <button type="button" class="ai-fab" id="btn-ai-fab" aria-haspopup="dialog" aria-expanded="false" aria-controls="ai-popup">
+  <!-- PERSISTENT DRAGGABLE FLOATING AI FORENSIC ASSISTANT (ALL VIEWS) -->
+  <button type="button" class="ai-fab" id="btn-ai-fab" aria-haspopup="dialog" aria-expanded="false" aria-controls="ai-popup" title="Klik untuk buka Tanya AI atau seret untuk memindahkan posisi">
+    <svg class="drag-grip-icon" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3.5" cy="3.5" r="1.3"/>
+      <circle cx="8.5" cy="3.5" r="1.3"/>
+      <circle cx="3.5" cy="8" r="1.3"/>
+      <circle cx="8.5" cy="8" r="1.3"/>
+      <circle cx="3.5" cy="12.5" r="1.3"/>
+      <circle cx="8.5" cy="12.5" r="1.3"/>
+    </svg>
     <span class="logo-chip logo-chip-dark">
       <img src="static/logos/ollama.svg" alt="" width="16" height="16">
     </span>
@@ -741,8 +755,16 @@
   </button>
 
   <section id="ai-popup" class="ai-popup" role="dialog" aria-modal="false" aria-labelledby="ai-popup-title" hidden>
-    <div class="ai-popup-header">
+    <div class="ai-popup-header" id="ai-popup-drag-handle" title="Seret bar ini untuk memindahkan jendela Tanya AI">
       <div class="popup-head-brand">
+        <svg class="drag-grip-icon" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+          <circle cx="3.5" cy="3.5" r="1.3"/>
+          <circle cx="8.5" cy="3.5" r="1.3"/>
+          <circle cx="3.5" cy="8" r="1.3"/>
+          <circle cx="8.5" cy="8" r="1.3"/>
+          <circle cx="3.5" cy="12.5" r="1.3"/>
+          <circle cx="8.5" cy="12.5" r="1.3"/>
+        </svg>
         <span class="logo-chip logo-chip-dark">
           <img src="static/logos/qwen.svg" alt="Qwen Ollama" width="18" height="18">
         </span>
@@ -752,6 +774,11 @@
         </div>
       </div>
       <div class="ai-popup-controls">
+        <button type="button" class="popup-icon-btn" id="btn-ai-reset-pos" aria-label="Reset posisi panel dan tombol Tanya AI" title="Reset posisi">
+          <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 10A5 5 0 1 1 6.8 13.8M5 10V6.5M5 10H8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
         <button type="button" class="popup-icon-btn" id="btn-ai-archive" aria-label="Buka tampilan arsip penuh" title="Tampilan arsip penuh">
           <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M4 5.5H16M4 10H16M4 14.5H11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -801,6 +828,59 @@
         </div>
         <button type="submit" class="btn-primary" id="btn-popup-ask-submit">Kirim</button>
       </div>
+    </form>
+  </section>
+
+  <!-- VS CODE-STYLE DOCKED BOTTOM REAL LIVE TERMINAL DRAWER -->
+  <section id="vscode-terminal-drawer" class="vscode-terminal" aria-label="Terminal Live Pipeline dan Azure Workbench" hidden>
+    <div class="vscode-term-resize" id="term-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Seret untuk mengubah tinggi terminal" title="Seret naik atau turun untuk mengubah tinggi terminal">
+      <span class="vscode-term-grip" aria-hidden="true"></span>
+    </div>
+
+    <div class="vscode-term-bar">
+      <div class="vscode-term-tabs" role="tablist" aria-label="Mode terminal live">
+        <button type="button" role="tab" class="vscode-term-tab is-active" data-term-tab="local_nfp" aria-selected="true">
+          <img src="static/logos/python.svg" alt="" width="14" height="14">
+          <span>Pipeline Live (nfp)</span>
+        </button>
+        <button type="button" role="tab" class="vscode-term-tab" data-term-tab="azure_wb" aria-selected="false">
+          <img src="static/logos/azure.svg" alt="" width="14" height="14">
+          <span>Azure Workbench (wb-arya)</span>
+        </button>
+        <button type="button" role="tab" class="vscode-term-tab" data-term-tab="cloud_logs" aria-selected="false">
+          <img src="static/logos/docker.svg" alt="" width="14" height="14">
+          <span>Cloud Job Logs (job-nfp)</span>
+        </button>
+      </div>
+
+      <div class="vscode-term-actions">
+        <span class="vscode-term-status" id="term-status-pill">SIAP</span>
+        <button type="button" class="term-bar-btn term-bar-btn-lime" id="btn-term-autorun">Auto-Run</button>
+        <button type="button" class="term-bar-btn term-bar-btn-blue" id="btn-term-wb-start" hidden>Start / Connect wb-arya</button>
+        <button type="button" class="term-bar-btn term-bar-btn-danger" id="btn-term-wb-stop" hidden>Stop wb-arya ($0)</button>
+        <button type="button" class="term-bar-btn" id="btn-term-clear">Bersihkan</button>
+        <button type="button" class="term-bar-icon-btn" id="btn-term-max" aria-label="Perbesar atau kembalikan tinggi terminal" title="Perbesar panel">
+          <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 12.5L10 7.5L15 12.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button type="button" class="term-bar-icon-btn" id="btn-term-close" aria-label="Tutup panel terminal" title="Tutup terminal">
+          <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="vscode-term-quick" id="vscode-term-chips" aria-label="Pintasan perintah cepat terminal"></div>
+
+    <div class="vscode-term-output" id="vscode-term-output" role="log" aria-live="polite" tabindex="0"></div>
+
+    <form id="vscode-term-form" class="vscode-term-input-row">
+      <span class="vscode-term-prompt" id="vscode-term-prompt">nfp$</span>
+      <label for="vscode-term-input" class="sr-only">Ketik perintah terminal</label>
+      <input type="text" id="vscode-term-input" class="vscode-term-input" autocomplete="off" spellcheck="false" placeholder="Ketik perintah (mis. help, nfp verify, nfp azure status) lalu tekan Enter...">
+      <button type="submit" class="term-bar-btn term-bar-btn-lime" id="btn-term-send">Kirim</button>
     </form>
   </section>
 

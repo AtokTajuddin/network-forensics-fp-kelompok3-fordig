@@ -16,7 +16,15 @@ from pathlib import Path
 from unittest import mock
 
 from nfp.web import create_server
-from nfp.web.server import CASE_ID_RE, SKIP_DIR_NAMES, SKIP_DIR_PREFIXES, _read_packets_sqlite, _safe_slug, discover_cases
+from nfp.web.server import (
+    CASE_ID_RE,
+    SKIP_DIR_NAMES,
+    SKIP_DIR_PREFIXES,
+    _clean_terminal_text,
+    _read_packets_sqlite,
+    _safe_slug,
+    discover_cases,
+)
 
 
 def _http_request(url: str, *, method: str = "GET", data: bytes | None = None, headers: dict[str, str] | None = None):
@@ -982,6 +990,425 @@ class TestWebStudioServer(unittest.TestCase):
                     (0x1F300 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF),
                     f"Emoji codepoint U+{cp:04X} found in {fname}",
                 )
+
+        # 5. V4 visual polish & VS Code live terminal contracts
+        self.assertIn('id="vscode-terminal-drawer"', html)
+        self.assertIn('id="btn-toggle-terminal"', html)
+        self.assertIn('id="term-resize-handle"', html)
+        self.assertIn('id="btn-ai-reset-pos"', html)
+        self.assertIn('viewBox="0 0 64 68"', html)
+        self.assertIn('viewBox="0 0 1320 580"', html)
+
+        self.assertIn("border-top-right-radius: 0;", css)
+        self.assertIn("width: 1278px; height: 184px;", css)
+        self.assertIn("--ease-out-expo:", css)
+        self.assertNotIn("transition: all", css)
+        self.assertIn("makeDraggable(", js)
+        self.assertIn("nfp_pos_ai_fab", js)
+        self.assertIn("openBottomTerminal(", js)
+        self.assertIn("reqSeq", js)
+        self.assertIn('await apiJson("/api/terminal/stop"', js)
+        self.assertIn("height: min(62dvh, 460px);", css)
+
+    def test_v4_terminal_endpoints_csrf_allowlist_sse_and_zero_secret_leak(self) -> None:
+        import nfp.azure_client as az_mod
+
+        # 1. CSRF Origin 403 & Content-Type 415 on terminal POST endpoints
+        for ep in ("/api/terminal/start", "/api/terminal/input", "/api/terminal/stop"):
+            st_403, _, _ = _http_request(
+                f"{self.base}{ep}",
+                method="POST",
+                data=b"{}",
+                headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_403, 403, f"Expected 403 CSRF on {ep}")
+            st_415, _, _ = _http_request(
+                f"{self.base}{ep}",
+                method="POST",
+                data=b"{}",
+                headers={"Origin": self.base, "Content-Type": "text/plain"},
+            )
+            self.assertEqual(st_415, 415, f"Expected 415 CT on {ep}")
+
+        # 2. Invalid mode / action / workbench rejected with 400
+        for bad_payload in (
+            {"mode": "shell_exec"},
+            {"mode": "local_nfp", "action": "rm_rf"},
+            {"mode": "azure_wb", "workbench": "wb-evil"},
+        ):
+            st_bad, _, _ = _http_request(
+                f"{self.base}/api/terminal/start",
+                method="POST",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bad, 400, f"Expected 400 for {bad_payload}")
+
+        # 3. local_nfp real streaming + allowlisted input + unsafe shell rejection
+        st_loc, _, loc_body = _http_request(
+            f"{self.base}/api/terminal/start",
+            method="POST",
+            data=json.dumps({"mode": "local_nfp", "action": "validate_rules", "one_shot": False}).encode("utf-8"),
+            headers={"Origin": self.base, "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_loc, 200, loc_body.decode("utf-8", errors="replace"))
+        loc_info = json.loads(loc_body)
+        loc_sid = loc_info["session_id"]
+
+        # Send allowlisted 'help' & disallowed shell metacharacter command
+        st_help, _, help_body = _http_request(
+            f"{self.base}/api/terminal/input",
+            method="POST",
+            data=json.dumps({"session_id": loc_sid, "data": "help"}).encode("utf-8"),
+            headers={"Origin": self.base, "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_help, 200)
+        self.assertTrue(json.loads(help_body)["accepted"])
+
+        st_inj, _, inj_body = _http_request(
+            f"{self.base}/api/terminal/input",
+            method="POST",
+            data=json.dumps({"session_id": loc_sid, "data": "whoami; rm -rf /"}).encode("utf-8"),
+            headers={"Origin": self.base, "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_inj, 200)
+        self.assertTrue(json.loads(inj_body).get("rejected"))
+
+        # Stop local_nfp session cleanly & read SSE stream replay
+        st_stop, _, _ = _http_request(
+            f"{self.base}/api/terminal/stop",
+            method="POST",
+            data=json.dumps({"session_id": loc_sid, "stop_azure_aci": False}).encode("utf-8"),
+            headers={"Origin": self.base, "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_stop, 200)
+
+        st_sse, sse_hdrs, sse_raw = _http_request(f"{self.base}/api/terminal/stream?session_id={loc_sid}")
+        self.assertEqual(st_sse, 200)
+        self.assertTrue(sse_hdrs.get("Content-Type", "").startswith("text/event-stream"))
+        sse_text = sse_raw.decode("utf-8", errors="replace")
+        self.assertIn("event: chunk", sse_text)
+        self.assertIn("event: done", sse_text)
+        self.assertIn("Perintah aman terminal lokal", sse_text)
+        self.assertIn("Operator shell tidak diizinkan", sse_text)
+
+        # 4. cloud_logs streams live telemetry + active case azure/run.log
+        case_id = self._run_synthetic_case("v4-cloud-log")
+        az_dir = self.cases_dir / case_id / "azure"
+        az_dir.mkdir(exist_ok=True)
+        (az_dir / "run.log").write_text("[job-nfp-v4] zeek extraction ok\n", encoding="utf-8")
+
+        fake_tel = {
+            "connected": True,
+            "username": "5027241036@student.its.ac.id",
+            "job_executions": [{"name": "job-nfp-dcq2v", "status": "Succeeded", "start_time": "2026-12-17T10:00:00Z"}],
+            "workbenches": [{"name": "wb-arya", "group_state": "Stopped", "location": "indonesiacentral"}],
+            "workbench_logs": {"container_group": "wb-arya", "lines": ["[wb-arya] log line 1"], "line_count": 1, "error": None},
+        }
+        with mock.patch.object(az_mod, "get_azure_workbench_telemetry", return_value=fake_tel):
+            st_cl, _, cl_body = _http_request(
+                f"{self.base}/api/terminal/start",
+                method="POST",
+                data=json.dumps({"mode": "cloud_logs", "case_id": case_id}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_cl, 200)
+            cl_sid = json.loads(cl_body)["session_id"]
+            st_cl_s, _, cl_stream = _http_request(f"{self.base}/api/terminal/stream?session_id={cl_sid}")
+        self.assertEqual(st_cl_s, 200)
+        cl_text = cl_stream.decode("utf-8", errors="replace")
+        self.assertIn("job-nfp-dcq2v", cl_text)
+        self.assertIn("[wb-arya] log line 1", cl_text)
+        self.assertIn("[job-nfp-v4] zeek extraction ok", cl_text)
+        self.assertIn("event: done", cl_text)
+
+        # 5. azure_wb PTY bridge: NEVER leaks webSocketUri or password to JSON or SSE, supports stop_azure_aci
+        secret_uri = "wss://aci-exec.indonesiacentral.azurecontainer.io/exec/placeholder-uri-0001"
+        secret_pw = "pty-" + "0" * 8
+        sent_frames: list[str | bytes] = []
+
+        class _FakeWs:
+            def __init__(self) -> None:
+                self._msgs = [
+                    f"Welcome {secret_pw} from {secret_uri}\r\n",
+                    "\x1b[32mzeek version 7.0.4\x1b[0m\r\n",
+                ]
+
+            def __enter__(self) -> "_FakeWs":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def send(self, msg: str | bytes) -> None:
+                sent_frames.append(msg)
+
+            def recv(self, timeout: float = 1.0) -> str | None:
+                if self._msgs:
+                    return self._msgs.pop(0)
+                return None
+
+            def close(self) -> None:
+                return None
+
+        import websockets.sync.client as ws_client_mod
+
+        with mock.patch.object(
+            az_mod,
+            "get_workbench_state",
+            create=True,
+            return_value={"group_state": "Running", "container_state": "Running"},
+        ), \
+             mock.patch.object(
+                 az_mod,
+                 "request_azure_workbench_exec",
+                 create=True,
+                 return_value={"webSocketUri": secret_uri, "password": secret_pw, "workbench": "wb-arya"},
+             ), \
+             mock.patch.object(az_mod, "stop_azure_workbench", create=True, return_value={"stopped": True}) as m_stop_aci, \
+             mock.patch.object(ws_client_mod, "connect", return_value=_FakeWs()):
+            st_wb, _, wb_body = _http_request(
+                f"{self.base}/api/terminal/start",
+                method="POST",
+                data=json.dumps({"mode": "azure_wb", "workbench": "wb-arya", "auto_start": False, "auto_commands": True}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_wb, 200)
+            wb_text_json = wb_body.decode("utf-8", errors="replace")
+            self.assertNotIn(secret_uri, wb_text_json)
+            self.assertNotIn(secret_pw, wb_text_json)
+            wb_sid = json.loads(wb_body)["session_id"]
+
+            st_wb_sse, _, wb_sse_raw = _http_request(f"{self.base}/api/terminal/stream?session_id={wb_sid}")
+            self.assertEqual(st_wb_sse, 200)
+            wb_sse_text = wb_sse_raw.decode("utf-8", errors="replace")
+            self.assertNotIn(secret_uri, wb_sse_text)
+            self.assertNotIn(secret_pw, wb_sse_text)
+            self.assertIn("zeek version 7.0.4", wb_sse_text)
+            self.assertNotIn("\x1b[32m", wb_sse_text)
+            self.assertGreaterEqual(len(sent_frames), 2)
+            self.assertIsInstance(sent_frames[0], str)
+            self.assertEqual(sent_frames[0], secret_pw)
+            self.assertIsInstance(sent_frames[1], bytes)
+
+            st_wb_stop, _, stop_body = _http_request(
+                f"{self.base}/api/terminal/stop",
+                method="POST",
+                data=json.dumps({"session_id": wb_sid, "stop_azure_aci": True, "workbench": "wb-arya"}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_wb_stop, 200)
+            self.assertTrue(m_stop_aci.called)
+            self.assertTrue(json.loads(stop_body)["stop_azure_aci"])
+
+    def test_v4_fix1_secret_redaction_bearer_jwt_sas_and_account_key(self) -> None:
+        sample = (
+            "Authorization: Bearer test-token-00001111\n"
+            "jwt=eyJaaaaaaaaaa.bbbbbbbbbbbb.cccccccccccc\n"
+            "AccountKey=aaaa0000bbbb1111==;SharedAccessKey=cccc2222dddd3333==\n"
+            "https://example.blob.core.windows.net/c/f?sv=2024-01-01&sig=test-sig-0000\n"
+            "short_pw=abc\n"
+        )
+        cleaned = _clean_terminal_text(sample, {"abc"})
+        self.assertNotIn("test-token-00001111", cleaned)
+        self.assertIn("Bearer [REDACTED]", cleaned)
+        self.assertNotIn("eyJaaaaaaaaaa", cleaned)
+        self.assertIn("[REDACTED_JWT]", cleaned)
+        self.assertNotIn("aaaa0000bbbb1111==", cleaned)
+        self.assertIn("AccountKey=[REDACTED]", cleaned)
+        self.assertNotIn("cccc2222dddd3333==", cleaned)
+        self.assertIn("SharedAccessKey=[REDACTED]", cleaned)
+        self.assertNotIn("test-sig-0000", cleaned)
+        self.assertIn("sig=[REDACTED]", cleaned)
+        self.assertIn("sv=[REDACTED]", cleaned)
+        self.assertNotIn("=abc", cleaned)
+
+    def test_v4_fix1_zombie_session_race_prevented(self) -> None:
+        tm = self.server.terminal_manager
+        info = tm.start_session(mode="local_nfp", action="validate_rules", one_shot=False)
+        sid = info["session_id"]
+        sess = tm.get(sid)
+        self.assertIsNotNone(sess)
+        assert sess is not None
+
+        # Hold cmd_lock so queued follow-up thread blocks until after stop_session
+        with sess.cmd_lock:
+            res = tm.send_input(sid, "nfp azure status")
+            self.assertTrue(res["accepted"])
+            tm.stop_session(sid, stop_azure_aci=False)
+            # Even explicit non-terminal set_status while stop_event is set must be ignored
+            sess.set_status("running", "zombie attempt")
+            self.assertIn(sess.status, ("closed", "done"))
+
+        # Give follow-up thread a moment after lock release to see stop_event and exit cleanly
+        time.sleep(0.15)
+        self.assertIn(sess.status, ("closed", "done"))
+        with tm._lock:
+            self.assertEqual(tm._active_count_locked(), 0)
+
+    def test_v4_fix1_sse_drains_queued_chunks_and_done_on_close(self) -> None:
+        tm = self.server.terminal_manager
+        info = tm.start_session(mode="local_nfp", action="validate_rules", one_shot=False)
+        sid = info["session_id"]
+        sess = tm.get(sid)
+        self.assertIsNotNone(sess)
+        assert sess is not None
+
+        # Wait until initial batch finishes and session is in interactive 'ready' state
+        deadline = time.time() + 10.0
+        while time.time() < deadline and sess.status not in ("ready", "done", "closed"):
+            time.sleep(0.05)
+
+        received: list[str] = []
+
+        def _reader() -> None:
+            st, _, raw = _http_request(f"{self.base}/api/terminal/stream?session_id={sid}")
+            self.assertEqual(st, 200)
+            received.append(raw.decode("utf-8", errors="replace"))
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        # Wait until SSE subscriber is attached
+        sub_deadline = time.time() + 5.0
+        while time.time() < sub_deadline:
+            with sess.lock:
+                if sess.subscribers:
+                    break
+            time.sleep(0.02)
+
+        sess.emit("chunk", {"text": "FINAL_QUEUED_CHUNK_42\n", "kind": "ok"})
+        sess.close()
+        t.join(timeout=8.0)
+        self.assertFalse(t.is_alive(), "SSE stream did not terminate after sess.close()")
+        self.assertEqual(len(received), 1)
+        self.assertIn("FINAL_QUEUED_CHUNK_42", received[0])
+        self.assertIn("event: done", received[0])
+
+    def test_v4_fix1_azure_aci_container_wait_binary_stdin_and_retry(self) -> None:
+        import nfp.azure_client as az_mod
+        import websockets.sync.client as ws_client_mod
+
+        states = [
+            {"group_state": "Running", "container_state": "Waiting"},
+            {"group_state": "Running", "container_state": "Running"},
+        ]
+        state_idx = {"i": 0}
+        exec_called_at_state: list[tuple[str, str]] = []
+        sent_frames: list[tuple[int, str | bytes]] = []
+        ws_attempt = {"n": 0}
+        stdin_received = threading.Event()
+        ws_ready = threading.Event()
+        release_ws = threading.Event()
+
+        def _fake_get_state(_wb: str) -> dict:
+            idx = min(state_idx["i"], len(states) - 1)
+            cur = states[idx]
+            state_idx["i"] += 1
+            return cur
+
+        def _fake_exec(_wb: str, **_kw: object) -> dict:
+            # Record latest state observed when exec was called
+            cur = states[min(max(0, state_idx["i"] - 1), len(states) - 1)]
+            exec_called_at_state.append((cur["group_state"], cur["container_state"]))
+            return {
+                "webSocketUri": "wss://aci-exec.indonesiacentral.azurecontainer.io/exec/placeholder-uri-0002",
+                "password": "pty-" + "1" * 8,
+                "workbench": "wb-arya",
+            }
+
+        class _RetryFakeWs:
+            def __init__(self, attempt_num: int) -> None:
+                self._attempt = attempt_num
+                self._emitted = False
+
+            def __enter__(self) -> "_RetryFakeWs":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def send(self, msg: str | bytes) -> None:
+                sent_frames.append((self._attempt, msg))
+                if self._attempt == 2 and msg == b"ls -la /work\n":
+                    stdin_received.set()
+                    release_ws.set()
+
+            def recv(self, timeout: float = 1.0) -> bytes | None:
+                if self._attempt == 1:
+                    # Simulate immediate 0-byte close right after container boot -> must trigger retry!
+                    return None
+                if not self._emitted:
+                    self._emitted = True
+                    ws_ready.set()
+                    return b"zeek version 7.0.4\r\n"
+                release_ws.wait(timeout=2.0)
+                return None
+
+            def close(self) -> None:
+                release_ws.set()
+
+        def _fake_connect(_uri: str, **_kw: object) -> _RetryFakeWs:
+            ws_attempt["n"] += 1
+            return _RetryFakeWs(ws_attempt["n"])
+
+        orig_wait = threading.Event.wait
+
+        def _fast_wait(ev: threading.Event, timeout: float | None = None) -> bool:
+            if ev not in (ws_ready, stdin_received, release_ws) and timeout is not None and timeout >= 0.5:
+                return orig_wait(ev, min(timeout, 0.02))
+            return orig_wait(ev, timeout)
+
+        with mock.patch.object(az_mod, "get_workbench_state", create=True, side_effect=_fake_get_state), \
+             mock.patch.object(az_mod, "start_azure_workbench", create=True, return_value={"ok": True}) as m_start, \
+             mock.patch.object(az_mod, "request_azure_workbench_exec", create=True, side_effect=_fake_exec), \
+             mock.patch.object(ws_client_mod, "connect", side_effect=_fake_connect), \
+             mock.patch.object(threading.Event, "wait", _fast_wait):
+            st, _, body = _http_request(
+                f"{self.base}/api/terminal/start",
+                method="POST",
+                data=json.dumps({
+                    "mode": "azure_wb",
+                    "workbench": "wb-arya",
+                    "auto_start": True,
+                    "auto_commands": True,
+                }).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            sid = json.loads(body)["session_id"]
+            self.assertTrue(ws_ready.wait(timeout=5.0), "Second PTY attempt never connected")
+
+            # Send interactive STDIN while connected -> MUST arrive as bytes (opcode 0x2)
+            st_in, _, in_body = _http_request(
+                f"{self.base}/api/terminal/input",
+                method="POST",
+                data=json.dumps({"session_id": sid, "data": "ls -la /work"}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_in, 200, in_body.decode("utf-8", errors="replace"))
+            self.assertTrue(stdin_received.wait(timeout=5.0))
+
+            st_sse, _, sse_raw = _http_request(f"{self.base}/api/terminal/stream?session_id={sid}")
+            self.assertEqual(st_sse, 200)
+            sse_text = sse_raw.decode("utf-8", errors="replace")
+
+        # 1. exec_fn was NEVER called while container_state was Waiting; ONLY when both Running!
+        self.assertGreaterEqual(len(exec_called_at_state), 2)
+        self.assertTrue(all(g == "Running" and c == "Running" for g, c in exec_called_at_state))
+        self.assertFalse(m_start.called)  # Already group=Running, container=Waiting -> no duplicate start call
+        self.assertIn("group=Running, container=Waiting", sse_text)
+        self.assertIn("group=Running, container=Running", sse_text)
+        self.assertIn("zeek version 7.0.4", sse_text)
+
+        # 2. Attempt 2 sent password as str (TEXT 0x1), auto_commands + interactive stdin as bytes (BINARY 0x2)
+        att2 = [msg for att, msg in sent_frames if att == 2]
+        self.assertGreaterEqual(len(att2), 3)
+        self.assertIsInstance(att2[0], str)
+        self.assertEqual(att2[0], "pty-" + "1" * 8)
+        self.assertIsInstance(att2[1], bytes)
+        self.assertIn(b"wb status", att2[1])
+        self.assertIsInstance(att2[2], bytes)
+        self.assertEqual(att2[2], b"ls -la /work\n")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-/* Network Forensics Studio V3 (Kelompok 3 ITS)
+/* Network Forensics Studio (Kelompok 3 ITS)
  * Pure vanilla JS, zero external CDNs, 100% DOM-safe rendering via createElement/textContent.
  * Supports both local live server (`python -m nfp web`) and GitHub Pages static mode (`window.NFP_STATIC_MODE`).
  */
@@ -25,6 +25,17 @@
     activeJobId: null,
     jobPollTimer: null,
     toastTimer: null,
+    terminal: {
+      open: false,
+      tab: "local_nfp",
+      sessionId: null,
+      eventSource: null,
+      status: "idle",
+      height: 310,
+      maximized: false,
+      reqSeq: 0,
+      hasRunOnce: { local_nfp: false, azure_wb: false, cloud_logs: false },
+    },
   };
 
   const NODE_META = {
@@ -513,7 +524,7 @@
       return;
     }
     const availW = Math.max(320, vp.clientWidth - 36);
-    const ratioPct = Math.floor((availW / 1280) * 100);
+    const ratioPct = Math.floor((availW / 1320) * 100);
     let best = ZOOM_STEPS[0];
     for (const step of ZOOM_STEPS) {
       if (step <= 100 && step <= ratioPct) best = step;
@@ -534,7 +545,7 @@
   }
 
   /* ----------------------------------------------------------------------
-   * Cardiology Real-Data Inline SVG Sparkline (Blood-Pressure Motif)
+   * Real-Data Inline SVG Forensic Activity Sparkline
    * ---------------------------------------------------------------------- */
   function renderVitalsSparkline(detail) {
     const svg = $("vitals-sparkline-svg");
@@ -900,7 +911,7 @@
   }
 
   /* ----------------------------------------------------------------------
-   * Cardiology Bottom Floating Timeline Scrubber
+   * Bottom Floating Timeline Scrubber
    * ---------------------------------------------------------------------- */
   function renderScrubber(detail) {
     const rangeEl = $("scrubber-range");
@@ -1024,13 +1035,20 @@
     const copyLocBtn = el("button", { type: "button", class: "term-copy-btn" }, "Salin Perintah");
     copyLocBtn.addEventListener("click", () => copyText(tv.local_cmd, copyLocBtn));
 
+    const openLiveTermBtn = el("button", { type: "button", class: "term-copy-btn" }, "Buka Terminal Live");
+    openLiveTermBtn.addEventListener("click", () => {
+      const targetTab = nodeId === "azure" ? "cloud_logs" : "local_nfp";
+      const targetAction = nodeId === "protect" ? "verify_case" : (nodeId === "detect" ? "validate_rules" : "full_audit");
+      openBottomTerminal(targetTab, { autoRun: true, action: targetAction });
+    });
+
     const termWin = el("div", { class: "terminal-window" }, [
       el("div", { class: "terminal-header" }, [
         el("span", { class: "terminal-ident" }, [
           el("img", { src: "static/logos/azure.svg", alt: "Azure Workbench", width: "15", height: "15" }),
           el("span", null, tv.shell_label || "wb-arya@rg-nfp-app | job-nfp"),
         ]),
-        el("span", { class: "status-tag tag-info" }, "TERMINAL NYATA"),
+        openLiveTermBtn,
       ]),
       el("div", { class: "terminal-body" }, [
         el("div", { class: "term-cmd-box" }, [
@@ -1272,7 +1290,7 @@
       return;
     }
 
-    // Cardiology pill forensic tokens (inspired by Aspirin x2 / bisoprolol x3)
+    // Forensic alert token pills
     const tokenCard = el("div", { class: "inspector-card" }, [el("h4", null, `Token Alert Cepat (${alerts.length})`)]);
     const tokenRow = el("div", { class: "token-pill-list" });
     for (const a of alerts.slice(0, 12)) {
@@ -1876,6 +1894,142 @@
   }
 
   /* ----------------------------------------------------------------------
+   * DRAGGABLE POSITIONING HELPER (Pointer Events + Clamping + localStorage)
+   * ---------------------------------------------------------------------- */
+  function clampElementToViewport(node) {
+    if (!node || !node.classList.contains("has-custom-pos") || node.hidden) return;
+    const rect = node.getBoundingClientRect();
+    const curLeft = parseFloat(node.style.left);
+    const curTop = parseFloat(node.style.top);
+    if (!Number.isFinite(curLeft) || !Number.isFinite(curTop)) return;
+    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+    node.style.left = Math.min(Math.max(8, curLeft), maxLeft) + "px";
+    node.style.top = Math.min(Math.max(8, curTop), maxTop) + "px";
+  }
+
+  function restoreSavedPosition(node, storageKey) {
+    if (!node || !storageKey) return;
+    try {
+      const raw = window.localStorage ? window.localStorage.getItem(storageKey) : null;
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.left === "number" && typeof parsed.top === "number") {
+        node.style.left = parsed.left + "px";
+        node.style.top = parsed.top + "px";
+        node.style.right = "auto";
+        node.style.bottom = "auto";
+        node.classList.add("has-custom-pos");
+        clampElementToViewport(node);
+      }
+    } catch (_err) {
+      // Ignore storage access errors in restricted modes
+    }
+  }
+
+  function makeDraggable(node, handle, storageKey) {
+    if (!node || !handle) return;
+    restoreSavedPosition(node, storageKey);
+
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+    let dragging = false;
+
+    handle.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 && ev.pointerType === "mouse") return;
+      if (handle !== node && ev.target.closest("button, a, input, select, textarea")) return;
+      const rect = node.getBoundingClientRect();
+      pointerId = ev.pointerId;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origLeft = rect.left;
+      origTop = rect.top;
+      dragging = false;
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch (_err) {
+        // Ignore if capture unsupported
+      }
+    });
+
+    handle.addEventListener("pointermove", (ev) => {
+      if (pointerId === null || ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) > 6) {
+        dragging = true;
+        node.classList.add("is-dragging", "has-custom-pos");
+        node.style.right = "auto";
+        node.style.bottom = "auto";
+      }
+      if (!dragging) return;
+      const rect = node.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+      const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+      const nextLeft = Math.min(Math.max(8, origLeft + dx), maxLeft);
+      const nextTop = Math.min(Math.max(8, origTop + dy), maxTop);
+      node.style.left = Math.round(nextLeft) + "px";
+      node.style.top = Math.round(nextTop) + "px";
+    });
+
+    function finishDrag(ev) {
+      if (pointerId === null || (ev && ev.pointerId !== pointerId)) return;
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch (_err) {
+        // Ignore
+      }
+      pointerId = null;
+      if (dragging) {
+        node.classList.remove("is-dragging");
+        node.dataset.justDragged = "1";
+        setTimeout(() => {
+          delete node.dataset.justDragged;
+        }, 120);
+        try {
+          if (window.localStorage && storageKey) {
+            window.localStorage.setItem(
+              storageKey,
+              JSON.stringify({ left: parseFloat(node.style.left) || 0, top: parseFloat(node.style.top) || 0 })
+            );
+          }
+        } catch (_err) {
+          // Ignore
+        }
+      }
+      dragging = false;
+    }
+
+    handle.addEventListener("pointerup", finishDrag);
+    handle.addEventListener("pointercancel", finishDrag);
+  }
+
+  function resetAiFloatingPositions() {
+    for (const [id, key] of [
+      ["btn-ai-fab", "nfp_pos_ai_fab"],
+      ["ai-popup", "nfp_pos_ai_popup"],
+    ]) {
+      const node = $(id);
+      if (node) {
+        node.classList.remove("has-custom-pos", "is-dragging");
+        node.style.left = "";
+        node.style.top = "";
+        node.style.right = "";
+        node.style.bottom = "";
+      }
+      try {
+        if (window.localStorage) window.localStorage.removeItem(key);
+      } catch (_err) {
+        // Ignore
+      }
+    }
+    showToast("Posisi tombol dan panel Tanya AI dikembalikan ke sudut kanan bawah.");
+  }
+
+  /* ----------------------------------------------------------------------
    * FLOATING POP-UP AI ASSISTANT + FULL ARCHIVE VIEW
    * ---------------------------------------------------------------------- */
   function openAiPopup(prefillQuery) {
@@ -1883,6 +2037,7 @@
     const fab = $("btn-ai-fab");
     if (!popup) return;
     popup.hidden = false;
+    clampElementToViewport(popup);
     if (fab) fab.setAttribute("aria-expanded", "true");
     renderAskContext();
     renderAskResults();
@@ -1904,6 +2059,8 @@
   }
 
   function toggleAiPopup() {
+    const fab = $("btn-ai-fab");
+    if (fab && fab.dataset.justDragged === "1") return;
     const popup = $("ai-popup");
     if (!popup) return;
     if (popup.hidden) openAiPopup();
@@ -2684,6 +2841,421 @@
   }
 
   /* ----------------------------------------------------------------------
+   * VS CODE-STYLE DOCKED BOTTOM LIVE TERMINAL DRAWER (SSE + REAL PTY)
+   * ---------------------------------------------------------------------- */
+  const TERM_QUICK_COMMANDS = {
+    local_nfp: [
+      { label: "nfp azure status", cmd: "nfp azure status" },
+      { label: "nfp verify", cmd: "nfp verify" },
+      { label: "validate rules", cmd: "validate rules" },
+      { label: "eval synthetic", cmd: "eval synthetic" },
+      { label: "help", cmd: "help" },
+    ],
+    azure_wb: [
+      { label: "wb status", cmd: "wb status" },
+      { label: "wb cases", cmd: "wb cases" },
+      { label: "zeek --version", cmd: "zeek --version" },
+      { label: "tshark --version | head -n 2", cmd: "tshark --version | head -n 2" },
+    ],
+    cloud_logs: [],
+  };
+
+  function setTerminalStatusBadge(text, stateCls) {
+    const pill = $("term-status-pill");
+    const toggleBtn = $("btn-toggle-terminal");
+    if (pill) {
+      pill.textContent = text;
+      pill.className = "vscode-term-status" + (stateCls ? " " + stateCls : "");
+    }
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("is-streaming", stateCls === "is-live");
+    }
+  }
+
+  function appendTerminalLine(text, kind) {
+    const out = $("vscode-term-output");
+    if (!out || !text) return;
+    const cls = "term-line" + (kind && kind !== "stdout" ? " term-line-" + kind : "");
+    const lines = String(text).replace(/\r\n/g, "\n").split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i];
+      if (i === lines.length - 1 && ln === "") continue;
+      out.appendChild(el("div", { class: cls }, ln || " "));
+    }
+    while (out.childNodes.length > 600) {
+      out.removeChild(out.firstChild);
+    }
+    out.scrollTop = out.scrollHeight;
+  }
+
+  function clearTerminalOutput() {
+    const out = $("vscode-term-output");
+    if (out) clearEl(out);
+  }
+
+  function closeTerminalSse() {
+    if (state.terminal.eventSource) {
+      try {
+        state.terminal.eventSource.close();
+      } catch (_err) {
+        // Ignore
+      }
+      state.terminal.eventSource = null;
+    }
+  }
+
+  function renderTerminalControlsForTab(tab) {
+    document.querySelectorAll(".vscode-term-tab[data-term-tab]").forEach((btn) => {
+      const active = btn.dataset.termTab === tab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+
+    const isAzureWb = tab === "azure_wb";
+    const isCloudLogs = tab === "cloud_logs";
+    $("btn-term-wb-start").hidden = !isAzureWb;
+    $("btn-term-wb-stop").hidden = !isAzureWb;
+    $("btn-term-autorun").hidden = isAzureWb;
+
+    const prompt = $("vscode-term-prompt");
+    const input = $("vscode-term-input");
+    const form = $("vscode-term-form");
+    if (prompt) {
+      prompt.textContent = isAzureWb ? "wb-arya$" : (isCloudLogs ? "azure-log>" : "nfp$");
+    }
+    if (input) {
+      input.disabled = isCloudLogs || isStaticMode();
+      input.placeholder = isStaticMode()
+        ? "Mode pratinjau statis (log nyata terarsip, read-only)"
+        : (isAzureWb
+          ? "Ketik perintah bash pada container wb-arya (mis. wb cases, ls -la) lalu Enter..."
+          : (isCloudLogs
+            ? "Mode Cloud Job Logs bersifat read-only (klik Auto-Run untuk muat ulang)"
+            : "Ketik perintah aman nfp (mis. help, nfp verify, nfp azure status) lalu Enter..."));
+    }
+    if (form) {
+      const sendBtn = $("btn-term-send");
+      if (sendBtn) sendBtn.disabled = isCloudLogs || isStaticMode();
+    }
+
+    const chips = $("vscode-term-chips");
+    if (chips) {
+      clearEl(chips);
+      const list = TERM_QUICK_COMMANDS[tab] || [];
+      chips.hidden = list.length === 0 || isStaticMode();
+      for (const item of list) {
+        const chipBtn = el("button", { type: "button", class: "term-quick-chip" }, item.label);
+        chipBtn.addEventListener("click", () => {
+          $("vscode-term-input").value = item.cmd;
+          handleTerminalInputSend(item.cmd);
+        });
+        chips.appendChild(chipBtn);
+      }
+    }
+  }
+
+  function playStaticTerminalArchive(tab) {
+    clearTerminalOutput();
+    setTerminalStatusBadge("PRATINJAU STATIS", "");
+    appendTerminalLine("[INFO] Mode Pratinjau Statis (GitHub Pages): menampilkan log nyata terarsip dari artefak kasus Kelompok 3.\n", "info");
+    const detail = state.caseDetail;
+    const tv = detail && detail.terminal_views ? detail.terminal_views : null;
+    if (tab === "cloud_logs" || tab === "azure_wb") {
+      if (detail && detail.azure_meta && Array.isArray(detail.azure_meta.run_log) && detail.azure_meta.run_log.length) {
+        appendTerminalLine(`=== azure/run.log (${detail.case_id}) ===\n`, "azure");
+        for (const line of detail.azure_meta.run_log) appendTerminalLine(line + "\n", "stdout");
+      } else if (tv && tv.azure && Array.isArray(tv.azure.output_lines)) {
+        appendTerminalLine(`$ ${tv.azure.azure_cmd}\n`, "cmd");
+        for (const line of tv.azure.output_lines) appendTerminalLine(line + "\n", "azure");
+      } else {
+        appendTerminalLine("[AZURE] Tidak ada azure/run.log pada kasus terpilih. Pilih kasus azure-* untuk melihat log worker job-nfp.\n", "azure");
+      }
+    } else if (tv) {
+      const nodeKey = state.selectedNode && tv[state.selectedNode] ? state.selectedNode : "protect";
+      const view = tv[nodeKey];
+      appendTerminalLine(`$ ${view.local_cmd}\n`, "cmd");
+      for (const line of view.output_lines || []) appendTerminalLine(line + "\n", "stdout");
+      appendTerminalLine("\n[INFO] Jalankan `python -m nfp web` di lokal untuk eksekusi subprocess nyata dan koneksi PTY wb-arya.\n", "info");
+    } else {
+      appendTerminalLine("[INFO] Pilih kasus di atas untuk melihat rekaman log nyata.\n", "info");
+    }
+  }
+
+  async function startTerminalSession(tab, opts) {
+    const targetTab = tab || state.terminal.tab || "local_nfp";
+    const options = opts || {};
+    const seq = ++state.terminal.reqSeq;
+    state.terminal.tab = targetTab;
+    renderTerminalControlsForTab(targetTab);
+
+    if (isStaticMode()) {
+      playStaticTerminalArchive(targetTab);
+      return;
+    }
+
+    closeTerminalSse();
+    const prevId = state.terminal.sessionId;
+    if (prevId) {
+      state.terminal.sessionId = null;
+      await apiJson("/api/terminal/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: prevId, stop_azure_aci: false }),
+      }).catch(() => {});
+      if (seq !== state.terminal.reqSeq) return;
+    }
+
+    clearTerminalOutput();
+    setTerminalStatusBadge("MENGHUBUNGKAN", "is-live");
+
+    const payload = {
+      mode: targetTab,
+      case_id: state.activeCaseId || null,
+      action: options.action || "full_audit",
+      workbench: "wb-arya",
+      ai_mode: ($("quick-ai-mode") && $("quick-ai-mode").value) || "off",
+      auto_start: options.autoStart !== undefined ? Boolean(options.autoStart) : (targetTab === "azure_wb" ? Boolean(options.explicitConnect) : true),
+      auto_commands: true,
+    };
+
+    try {
+      const res = await apiJson("/api/terminal/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (seq !== state.terminal.reqSeq) {
+        if (res && res.session_id) {
+          apiJson("/api/terminal/stop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_id: res.session_id, stop_azure_aci: false }),
+          }).catch(() => {});
+        }
+        return;
+      }
+      state.terminal.sessionId = res.session_id;
+      state.terminal.hasRunOnce[targetTab] = true;
+      connectTerminalSse(res.session_id, targetTab);
+    } catch (err) {
+      if (seq !== state.terminal.reqSeq) return;
+      setTerminalStatusBadge("GAGAL", "is-err");
+      appendTerminalLine(`[ERR] Gagal memulai sesi terminal (${targetTab}): ${err.message}\n`, "err");
+    }
+  }
+
+  function connectTerminalSse(sessionId, tab) {
+    closeTerminalSse();
+    const url = `/api/terminal/stream?session_id=${encodeURIComponent(sessionId)}`;
+    const es = new EventSource(url);
+    state.terminal.eventSource = es;
+
+    es.addEventListener("chunk", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        appendTerminalLine(d.text || "", d.kind || "stdout");
+      } catch (_err) {
+        appendTerminalLine(ev.data + "\n", "stdout");
+      }
+    });
+
+    es.addEventListener("status", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        const st = String(d.status || "").toLowerCase();
+        state.terminal.status = st;
+        if (st === "connected") setTerminalStatusBadge("TERHUBUNG PTY", "is-live");
+        else if (st === "running" || st === "starting") setTerminalStatusBadge("MENGALIR", "is-live");
+        else if (st === "ready") setTerminalStatusBadge("SIAP INTERAKTIF", "is-live");
+        else if (st === "done") setTerminalStatusBadge("SELESAI", "");
+        else if (st === "error") setTerminalStatusBadge("GALAT", "is-err");
+        else setTerminalStatusBadge(st.toUpperCase() || "SIAP", "");
+      } catch (_err) {
+        // Ignore
+      }
+    });
+
+    es.addEventListener("done", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        const st = String(d.status || "done").toLowerCase();
+        setTerminalStatusBadge(st === "error" ? "GALAT" : "SELESAI", st === "error" ? "is-err" : "");
+      } catch (_err) {
+        setTerminalStatusBadge("SELESAI", "");
+      }
+      closeTerminalSse();
+      if (tab === "azure_wb" || tab === "cloud_logs") {
+        loadAzureWorkbench();
+      }
+    });
+
+    es.onerror = () => {
+      if (state.terminal.eventSource === es) {
+        closeTerminalSse();
+        if (state.terminal.status === "running" || state.terminal.status === "starting" || state.terminal.status === "connected") {
+          setTerminalStatusBadge("TERPUTUS", "is-err");
+        }
+      }
+    };
+  }
+
+  async function handleTerminalInputSend(rawCmd) {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
+    const text = String(rawCmd || "").trim();
+    if (!text) return;
+    if (text.toLowerCase() === "clear" && state.terminal.tab === "local_nfp") {
+      clearTerminalOutput();
+      return;
+    }
+    if (!state.terminal.sessionId) {
+      appendTerminalLine("[INFO] Memulai sesi terminal terlebih dahulu...\n", "info");
+      await startTerminalSession(state.terminal.tab, { autoStart: true, explicitConnect: state.terminal.tab === "azure_wb" });
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    if (!state.terminal.sessionId) return;
+    if (state.terminal.tab === "azure_wb") {
+      appendTerminalLine(`wb-arya$ ${text}\n`, "cmd");
+    }
+    try {
+      await apiJson("/api/terminal/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: state.terminal.sessionId, data: text + "\n" }),
+      });
+    } catch (err) {
+      appendTerminalLine(`[ERR] ${err.message}\n`, "err");
+    }
+  }
+
+  async function stopAzureWorkbenchFromTerminal() {
+    if (isStaticMode()) {
+      showToast(STATIC_READONLY_MSG);
+      return;
+    }
+    const btn = $("btn-term-wb-stop");
+    if (btn) btn.disabled = true;
+    appendTerminalLine("[AZURE] Mengirim perintah stop ke wb-arya agar biaya komputasi kembali $0...\n", "azure");
+    try {
+      const res = await apiJson("/api/terminal/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: state.terminal.sessionId,
+          stop_azure_aci: true,
+          workbench: "wb-arya",
+        }),
+      });
+      closeTerminalSse();
+      state.terminal.sessionId = null;
+      setTerminalStatusBadge("WB BERHENTI ($0)", "");
+      appendTerminalLine("[OK] Sesi ditutup dan permintaan stop wb-arya telah dikirim ke Azure ARM.\n", "ok");
+      if (res.aci_result && res.aci_result.error) {
+        appendTerminalLine(`[INFO] Catatan ARM: ${res.aci_result.error}\n`, "info");
+      }
+      await loadAzureWorkbench();
+    } catch (err) {
+      appendTerminalLine(`[ERR] Gagal menghentikan wb-arya: ${err.message}\n`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openBottomTerminal(tab, opts) {
+    const drawer = $("vscode-terminal-drawer");
+    const btn = $("btn-toggle-terminal");
+    if (!drawer) return;
+    const targetTab = tab || state.terminal.tab || "local_nfp";
+    const options = opts || {};
+
+    drawer.hidden = false;
+    state.terminal.open = true;
+    document.body.classList.add("has-terminal-open");
+    document.documentElement.style.setProperty("--term-drawer-h", state.terminal.height + "px");
+    if (btn) {
+      btn.classList.add("is-open");
+      btn.setAttribute("aria-expanded", "true");
+    }
+
+    const tabChanged = state.terminal.tab !== targetTab;
+    state.terminal.tab = targetTab;
+    renderTerminalControlsForTab(targetTab);
+
+    if (options.autoRun || tabChanged || !state.terminal.hasRunOnce[targetTab]) {
+      startTerminalSession(targetTab, options);
+    }
+  }
+
+  function closeBottomTerminal() {
+    const drawer = $("vscode-terminal-drawer");
+    const btn = $("btn-toggle-terminal");
+    if (!drawer) return;
+    drawer.hidden = true;
+    state.terminal.open = false;
+    document.body.classList.remove("has-terminal-open");
+    if (btn) {
+      btn.classList.remove("is-open");
+      btn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function toggleBottomTerminal() {
+    if (state.terminal.open) closeBottomTerminal();
+    else openBottomTerminal(state.terminal.tab || "local_nfp", { autoRun: !state.terminal.hasRunOnce[state.terminal.tab || "local_nfp"] });
+  }
+
+  function setupTerminalResize() {
+    const handle = $("term-resize-handle");
+    const drawer = $("vscode-terminal-drawer");
+    if (!handle || !drawer) return;
+
+    let pointerId = null;
+    let startY = 0;
+    let startH = 310;
+
+    handle.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 && ev.pointerType === "mouse") return;
+      pointerId = ev.pointerId;
+      startY = ev.clientY;
+      startH = drawer.getBoundingClientRect().height;
+      drawer.classList.add("is-resizing");
+      drawer.classList.remove("is-maximized");
+      state.terminal.maximized = false;
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch (_err) {
+        // Ignore
+      }
+    });
+
+    handle.addEventListener("pointermove", (ev) => {
+      if (pointerId === null || ev.pointerId !== pointerId) return;
+      const dy = startY - ev.clientY;
+      const maxH = Math.round(window.innerHeight * 0.8);
+      const nextH = Math.min(Math.max(190, Math.round(startH + dy)), maxH);
+      state.terminal.height = nextH;
+      drawer.style.height = nextH + "px";
+      document.documentElement.style.setProperty("--term-drawer-h", nextH + "px");
+    });
+
+    function endResize(ev) {
+      if (pointerId === null || (ev && ev.pointerId !== pointerId)) return;
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch (_err) {
+        // Ignore
+      }
+      pointerId = null;
+      drawer.classList.remove("is-resizing");
+    }
+
+    handle.addEventListener("pointerup", endResize);
+    handle.addEventListener("pointercancel", endResize);
+  }
+
+  /* ----------------------------------------------------------------------
    * Event Wiring & Bootstrap
    * ---------------------------------------------------------------------- */
   function bindEvents() {
@@ -2768,17 +3340,59 @@
       openAiPopup();
     });
 
-    // Floating AI Forensic Assistant Pop-Up
+    // Floating AI Forensic Assistant Pop-Up (Draggable + Reset Position)
     $("btn-ai-fab").addEventListener("click", toggleAiPopup);
     $("btn-ai-close").addEventListener("click", closeAiPopup);
+    $("btn-ai-reset-pos").addEventListener("click", resetAiFloatingPositions);
     $("btn-ai-expand").addEventListener("click", () => {
       $("ai-popup").classList.toggle("is-expanded");
+      clampElementToViewport($("ai-popup"));
     });
     $("btn-ai-archive").addEventListener("click", () => {
       closeAiPopup();
       switchView("ask");
     });
     $("btn-ask-back-pipeline").addEventListener("click", () => switchView("pipeline"));
+
+    // VS Code-Style Docked Bottom Live Terminal Drawer
+    $("btn-toggle-terminal").addEventListener("click", toggleBottomTerminal);
+    $("btn-term-close").addEventListener("click", closeBottomTerminal);
+    $("btn-term-clear").addEventListener("click", clearTerminalOutput);
+    $("btn-term-autorun").addEventListener("click", () => {
+      startTerminalSession(state.terminal.tab, { autoRun: true });
+    });
+    $("btn-term-wb-start").addEventListener("click", () => {
+      startTerminalSession("azure_wb", { autoRun: true, autoStart: true, explicitConnect: true });
+    });
+    $("btn-term-wb-stop").addEventListener("click", stopAzureWorkbenchFromTerminal);
+    $("btn-term-max").addEventListener("click", () => {
+      const drawer = $("vscode-terminal-drawer");
+      if (!drawer) return;
+      state.terminal.maximized = !state.terminal.maximized;
+      drawer.classList.toggle("is-maximized", state.terminal.maximized);
+      if (!state.terminal.maximized) {
+        drawer.style.height = state.terminal.height + "px";
+      } else {
+        drawer.style.height = "";
+      }
+    });
+    document.querySelectorAll(".vscode-term-tab[data-term-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        const nextTab = tabBtn.dataset.termTab;
+        if (nextTab === "azure_wb") {
+          openBottomTerminal("azure_wb", { autoRun: true, autoStart: false });
+        } else {
+          openBottomTerminal(nextTab, { autoRun: true });
+        }
+      });
+    });
+    $("vscode-term-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = $("vscode-term-input");
+      const val = inp.value;
+      inp.value = "";
+      handleTerminalInputSend(val);
+    });
 
     document.querySelectorAll("[data-popup-prompt]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2788,9 +3402,14 @@
     });
     $("popup-ask-form").addEventListener("submit", handlePopupAskSubmit);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("ai-popup") && !$("ai-popup").hidden) {
-        closeAiPopup();
-        $("btn-ai-fab").focus();
+      if (e.key === "Escape") {
+        if ($("ai-popup") && !$("ai-popup").hidden) {
+          closeAiPopup();
+          $("btn-ai-fab").focus();
+        } else if (state.terminal.open && $("vscode-terminal-drawer") && $("vscode-terminal-drawer").contains(document.activeElement)) {
+          closeBottomTerminal();
+          $("btn-toggle-terminal").focus();
+        }
       }
     });
 
@@ -2852,7 +3471,11 @@
       if (e.target === $("run-dialog")) closeRunDialog();
     });
 
-    window.addEventListener("resize", scheduleEdgeRecompute);
+    window.addEventListener("resize", () => {
+      scheduleEdgeRecompute();
+      clampElementToViewport($("btn-ai-fab"));
+      clampElementToViewport($("ai-popup"));
+    });
   }
 
   async function init() {
@@ -2861,6 +3484,10 @@
       if (sb) sb.hidden = false;
     }
     bindEvents();
+    makeDraggable($("btn-ai-fab"), $("btn-ai-fab"), "nfp_pos_ai_fab");
+    makeDraggable($("ai-popup"), $("ai-popup-drag-handle"), "nfp_pos_ai_popup");
+    setupTerminalResize();
+    renderTerminalControlsForTab("local_nfp");
     setupCanvasObservers();
     fitCanvas();
     scheduleEdgeRecompute();
