@@ -134,6 +134,38 @@ def cmd_web(args):
     return 0
 
 
+def cmd_azure(args):
+    import json
+    from nfp.azure_client import (
+        azure_status,
+        list_azure_cases,
+        login_azure_interactive,
+        logout_azure,
+    )
+
+    try:
+        if args.azure_cmd == "status":
+            res = azure_status(args.account)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.azure_cmd == "login":
+            res = login_azure_interactive(args.account, tenant_id=args.tenant_id)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("connected") else 1
+        if args.azure_cmd == "logout":
+            res = logout_azure(args.account)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.azure_cmd == "list":
+            res = list_azure_cases(args.account)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("connected") else 1
+    except Exception as exc:
+        print(f"Operasi Azure gagal: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
 def main(argv=None):
     # Nama berkas bukti bisa memuat karakter yang tidak dikenal konsol Windows.
     if hasattr(sys.stdout, "reconfigure"):
@@ -179,6 +211,20 @@ def main(argv=None):
     web_p.add_argument("--storage-account", default="stnfpkel3ev1212", help="nama Azure Storage account")
     web_p.add_argument("--open", action="store_true", help="buka browser otomatis setelah server siap")
     web_p.set_defaults(func=cmd_web)
+
+    az_p = sub.add_parser("azure", help="kelola koneksi Azure Blob Storage (status, login, logout, list)")
+    az_sub = az_p.add_subparsers(dest="azure_cmd", required=True)
+    for act, hlp in (
+        ("status", "cek status koneksi dan autentikasi Azure"),
+        ("login", "login interaktif Entra ID via browser dan simpan cache lokal"),
+        ("logout", "hapus catatan login Azure tersimpan"),
+        ("list", "daftar kasus dan bukti di Azure Blob Storage"),
+    ):
+        sp_az = az_sub.add_parser(act, help=hlp)
+        sp_az.add_argument("--account", default="stnfpkel3ev1212", help="nama Azure Storage account")
+        if act == "login":
+            sp_az.add_argument("--tenant-id", help="ID tenant Entra ID opsional")
+        sp_az.set_defaults(func=cmd_azure)
 
     args = parser.parse_args(argv)
     return args.func(args)

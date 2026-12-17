@@ -1,11 +1,10 @@
-"""Konektor opsional Azure Blob Storage (stnfpkel3ev1212) dan verifikator Proof-Carrying STIX 2.1.
+"""Konektor opsional Azure Blob Storage (stnfpkel3ev1212), auto-connect Entra ID, WORM upload, dan verifikator Proof-Carrying STIX 2.1.
 
 Menggunakan azure-storage-blob dan azure-identity bila tersedia; selalu mengembalikan status
 jujur tanpa data palsu ketika SDK belum terpasang, kredensial belum login, atau host luring.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -17,20 +16,41 @@ from nfp.collect.collector import iter_capture_packets
 from nfp.protect.chain import sha256_bytes, sha256_file
 
 DEFAULT_STORAGE_ACCOUNT = os.environ.get("NFP_STORAGE_ACCOUNT", "stnfpkel3ev1212")
+DEFAULT_SUBSCRIPTION_ID = os.environ.get("NFP_SUBSCRIPTION_ID", "efcd4c84-c375-46a9-8f97-83aaa0376f84")
+DEFAULT_RESOURCE_GROUP_APP = os.environ.get("NFP_RG_APP", "rg-nfp-app")
+DEFAULT_RESOURCE_GROUP_EVIDENCE = os.environ.get("NFP_RG_EVIDENCE", "rg-nfp-evidence")
+TOKEN_CACHE_NAME = "nfp-kelompok3-azure"
+AUTH_RECORD_PATH = Path.home() / ".nfp" / "azure_auth_record.json"
+STORAGE_SCOPE = "https://storage.azure.com/.default"
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+
 SAFE_BLOB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+STRICT_CASE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RESERVED_CASE_METADATA = {"run.json", "retrohunt.json", "observations.json"}
 
 try:
-    from azure.core.exceptions import AzureError, ResourceNotFoundError
-    from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+    from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
+    from azure.identity import (
+        AuthenticationRecord,
+        ChainedTokenCredential,
+        DefaultAzureCredential,
+        InteractiveBrowserCredential,
+        ManagedIdentityCredential,
+        TokenCachePersistenceOptions,
+    )
     from azure.storage.blob import BlobServiceClient
 
     AZURE_SDK_INSTALLED = True
 except ImportError:  # pragma: no cover - fallback ketika SDK opsional tidak terpasang
     AzureError = Exception
+    ResourceExistsError = Exception
     ResourceNotFoundError = Exception
+    AuthenticationRecord = None
+    ChainedTokenCredential = None
     DefaultAzureCredential = None
+    InteractiveBrowserCredential = None
     ManagedIdentityCredential = None
+    TokenCachePersistenceOptions = None
     BlobServiceClient = None
     AZURE_SDK_INSTALLED = False
 
@@ -67,16 +87,66 @@ def _safe_evidence_filename(ev_blob: str) -> str:
     return clean[:128]
 
 
-def _credential():
+def _default_resource_groups() -> dict[str, str]:
+    return {"app": DEFAULT_RESOURCE_GROUP_APP, "evidence": DEFAULT_RESOURCE_GROUP_EVIDENCE}
+
+
+def _cache_options():
+    if TokenCachePersistenceOptions is None:
+        return None
+    try:
+        return TokenCachePersistenceOptions(name=TOKEN_CACHE_NAME)
+    except Exception:
+        return None
+
+
+def _load_cached_auth_record() -> tuple[object | None, str | None]:
+    """Muat AuthenticationRecord tersimpan di ~/.nfp/azure_auth_record.json bila ada."""
+    if not AZURE_SDK_INSTALLED or AuthenticationRecord is None or not AUTH_RECORD_PATH.is_file():
+        return None, None
+    try:
+        raw = AUTH_RECORD_PATH.read_text(encoding="utf-8")
+        record = AuthenticationRecord.deserialize(raw)
+        username = getattr(record, "username", None)
+        if not username:
+            try:
+                username = json.loads(raw).get("username")
+            except ValueError:
+                username = None
+        return record, username
+    except Exception:
+        return None, None
+
+
+def _build_credential() -> tuple[object, str, str | None, bool]:
+    """Bangun kredensial senyap (cached browser -> DefaultAzureCredential) tanpa popup tak diminta."""
     if not AZURE_SDK_INSTALLED:
         raise RuntimeError("Paket azure-storage-blob / azure-identity belum terpasang.")
     cid = os.environ.get("AZURE_CLIENT_ID")
     if cid:
-        return ManagedIdentityCredential(client_id=cid)
-    return DefaultAzureCredential(
+        return ManagedIdentityCredential(client_id=cid), "managed_identity", None, False
+
+    default_cred = DefaultAzureCredential(
         exclude_interactive_browser_credential=True,
         exclude_visual_studio_code_credential=True,
     )
+    record, username = _load_cached_auth_record()
+    if record is not None and InteractiveBrowserCredential is not None and ChainedTokenCredential is not None:
+        try:
+            cached_cred = InteractiveBrowserCredential(
+                authentication_record=record,
+                cache_persistence_options=_cache_options(),
+                disable_automatic_authentication=True,
+            )
+            return ChainedTokenCredential(cached_cred, default_cred), "cached_browser", username, True
+        except Exception:
+            pass
+    return default_cred, "default_credential", username, record is not None
+
+
+def _credential():
+    cred, _, _, _ = _build_credential()
+    return cred
 
 
 def _blob_service(account: str, *, timeout: int = 4):
@@ -95,38 +165,164 @@ def _blob_service(account: str, *, timeout: int = 4):
 def azure_status(account: str | None = None, *, timeout: int = 4) -> dict:
     """Periksa status koneksi Azure Blob Storage dengan timeout singkat (tidak memblokir UI)."""
     acct = (account or DEFAULT_STORAGE_ACCOUNT).strip()
+    record, cached_user = _load_cached_auth_record()
+    has_cached = record is not None
+    base = {
+        "sdk_installed": AZURE_SDK_INSTALLED,
+        "storage_account": acct,
+        "subscription_id": DEFAULT_SUBSCRIPTION_ID,
+        "resource_groups": _default_resource_groups(),
+        "connected": False,
+        "auth_source": "none",
+        "username": cached_user,
+        "has_cached_login": has_cached,
+        "error": None,
+    }
     if not AZURE_SDK_INSTALLED:
-        return {
-            "sdk_installed": False,
-            "storage_account": acct,
-            "connected": False,
-            "error": "azure-storage-blob atau azure-identity belum terpasang",
-        }
+        base["error"] = "azure-storage-blob atau azure-identity belum terpasang"
+        return base
     if not acct:
-        return {
-            "sdk_installed": True,
-            "storage_account": "",
-            "connected": False,
-            "error": "NFP_STORAGE_ACCOUNT belum diset",
-        }
+        base["error"] = "NFP_STORAGE_ACCOUNT belum diset"
+        return base
+
+    auth_source = "managed_identity" if os.environ.get("AZURE_CLIENT_ID") else (
+        "cached_browser" if has_cached else "default_credential"
+    )
+    base["auth_source"] = auth_source
     try:
         svc = _blob_service(acct, timeout=timeout)
         cc = svc.get_container_client("cases")
         next(iter(cc.list_blobs(results_per_page=1)), None)
-        return {
-            "sdk_installed": True,
-            "storage_account": acct,
-            "connected": True,
-            "error": None,
-        }
+        base["connected"] = True
+        return base
     except Exception as exc:
         msg = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        return {
-            "sdk_installed": True,
-            "storage_account": acct,
-            "connected": False,
-            "error": f"{type(exc).__name__}: {msg[:240]}",
-        }
+        base["error"] = f"{type(exc).__name__}: {msg[:240]}"
+        return base
+
+
+def login_azure_interactive(
+    account: str | None = None,
+    *,
+    tenant_id: str | None = None,
+    timeout: int = 120,
+) -> dict:
+    """Login interaktif Entra ID satu kali melalui browser, simpan cache DPAPI & auth record, lalu cek koneksi."""
+    if not AZURE_SDK_INSTALLED or InteractiveBrowserCredential is None:
+        raise RuntimeError("Paket azure-storage-blob dan azure-identity belum terpasang.")
+
+    kwargs: dict = {"cache_persistence_options": _cache_options(), "timeout": timeout}
+    tid = (tenant_id or os.environ.get("AZURE_TENANT_ID") or "").strip()
+    if tid:
+        kwargs["tenant_id"] = tid
+
+    cred = InteractiveBrowserCredential(**kwargs)
+    record = cred.authenticate(scopes=[STORAGE_SCOPE])
+
+    AUTH_RECORD_PATH.parent.mkdir(parents=True, exist_ok=True)
+    AUTH_RECORD_PATH.write_text(record.serialize(), encoding="utf-8")
+    try:
+        os.chmod(AUTH_RECORD_PATH, 0o600)
+    except OSError:
+        pass
+
+    return azure_status(account, timeout=min(max(timeout, 4), 10))
+
+
+def logout_azure(account: str | None = None) -> dict:
+    """Hapus cache catatan autentikasi Azure lokal (~/.nfp/azure_auth_record.json)."""
+    try:
+        if AUTH_RECORD_PATH.is_file():
+            AUTH_RECORD_PATH.unlink()
+    except OSError:
+        pass
+    return azure_status(account, timeout=4)
+
+
+def upload_evidence_to_azure(
+    pcap_path: Path | str,
+    case_slug: str,
+    *,
+    account: str | None = None,
+    confirm_worm: bool = False,
+    timeout: int = 120,
+) -> dict:
+    """Unggah PCAP bukti ke container WORM `evidence/<case_slug>/<filename>` (immutable 20 hari).
+
+    Wajib menyertakan `confirm_worm=True` untuk mencegah unggahan tidak sengaja.
+    """
+    if confirm_worm is not True:
+        raise ValueError(
+            "Konfirmasi WORM wajib (confirm_worm=True): container evidence terkunci immutable "
+            "selama 20 hari dan berkas tidak dapat dihapus atau ditimpa."
+        )
+    if not AZURE_SDK_INSTALLED:
+        raise RuntimeError("Paket azure-storage-blob dan azure-identity belum terpasang.")
+
+    if not isinstance(case_slug, str):
+        raise ValueError("case_slug wajib berupa string non-kosong.")
+    raw_slug = case_slug.strip()
+    if (
+        not raw_slug
+        or "/" in raw_slug
+        or "\\" in raw_slug
+        or ".." in raw_slug
+        or not STRICT_CASE_SLUG_RE.fullmatch(raw_slug)
+    ):
+        raise ValueError(
+            f"case_slug tidak valid ({case_slug!r}): hanya huruf, angka, '-', '_' "
+            "(1..64 karakter, diawali alfanumerik, tanpa '/' atau '..')."
+        )
+
+    src = Path(pcap_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Berkas capture tidak ditemukan: {src}")
+    size_bytes = src.stat().st_size
+    if size_bytes <= 0 or size_bytes > MAX_UPLOAD_BYTES:
+        raise ValueError(f"Ukuran berkas tidak valid ({size_bytes} byte; batas 1..{MAX_UPLOAD_BYTES} byte).")
+    raw_name = src.name
+    lower_name = raw_name.lower()
+    if (
+        not _is_safe_blob_filename(raw_name)
+        or lower_name in RESERVED_CASE_METADATA
+        or lower_name.endswith((".stix.json", ".tsr"))
+        or not lower_name.endswith((".pcap", ".pcapng"))
+    ):
+        raise ValueError(
+            f"Nama berkas bukti tidak aman untuk container WORM ({raw_name!r}): "
+            "gunakan nama [A-Za-z0-9._-] tanpa spasi/traversal dan berekstensi .pcap atau .pcapng."
+        )
+
+    acct = (account or DEFAULT_STORAGE_ACCOUNT).strip()
+    blob_name = f"{raw_slug}/{raw_name}"
+    sha = sha256_file(src)
+
+    svc = _blob_service(acct, timeout=timeout)
+    ev_cc = svc.get_container_client("evidence")
+    try:
+        with src.open("rb") as fh:
+            ev_cc.upload_blob(
+                blob_name,
+                fh,
+                overwrite=False,
+                metadata={"sha256": sha, "case_id": raw_slug, "via": "nfp"},
+            )
+    except Exception as exc:
+        if isinstance(exc, ResourceExistsError) or type(exc).__name__ in ("FileExistsError", "ResourceExistsError"):
+            raise FileExistsError(
+                f"evidence/{blob_name} sudah ada dan terkunci WORM (tidak bisa ditimpa); gunakan nama berkas atau case_slug lain."
+            ) from None
+        raise
+
+    return {
+        "blob": f"evidence/{blob_name}",
+        "blob_name": blob_name,
+        "case_id": raw_slug,
+        "sha256": sha,
+        "size_bytes": size_bytes,
+        "storage_account": acct,
+        "worm_locked_days": 20,
+    }
 
 
 def list_azure_cases(account: str | None = None, *, timeout: int = 8) -> dict:
@@ -427,8 +623,8 @@ def import_azure_case(
     dest_dir = Path(dest_root).resolve() / f"azure-{safe_id}"
     azure_dir = dest_dir / "azure"
     azure_dir.mkdir(parents=True, exist_ok=True)
-
     azure_root = azure_dir.resolve()
+
     downloaded: dict[str, str] = {}
     for blob_name in case_blobs:
         rel = blob_name[len(prefix) :]

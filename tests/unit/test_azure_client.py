@@ -9,7 +9,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nfp.azure_client import azure_status, import_azure_case, list_azure_cases, verify_stix_bundle
+from nfp.azure_client import (
+    DEFAULT_SUBSCRIPTION_ID,
+    azure_status,
+    import_azure_case,
+    list_azure_cases,
+    login_azure_interactive,
+    logout_azure,
+    upload_evidence_to_azure,
+    verify_stix_bundle,
+)
+from nfp.cli import main as cli_main
 from nfp.protect.chain import sha256_bytes, sha256_file
 
 
@@ -229,6 +239,105 @@ class AzureClientAndWorkbenchTest(unittest.TestCase):
         self.assertEqual((azure_dir / "run.json").read_bytes(), run_bytes)
         self.assertEqual(Path(res["pcap_path"]).name, "evidence.pcap")
         self.assertTrue(res["verification"]["valid"], res["verification"]["problems"])
+
+    def test_azure_cached_auth_record_login_logout_and_cli(self):
+        import contextlib
+        import io
+        from nfp import azure_client
+
+        auth_file = self.root / ".nfp" / "azure_auth_record.json"
+        fake_record = mock.Mock()
+        fake_record.username = "5027241036@student.its.ac.id"
+        fake_record.serialize.return_value = json.dumps({"username": "5027241036@student.its.ac.id"})
+
+        fake_svc = mock.Mock()
+        fake_svc.get_container_client.return_value.list_blobs.return_value = []
+
+        with mock.patch.object(azure_client, "AUTH_RECORD_PATH", auth_file), mock.patch.object(
+            azure_client, "InteractiveBrowserCredential"
+        ) as ibc, mock.patch.object(azure_client, "AuthenticationRecord") as ar_cls, mock.patch(
+            "nfp.azure_client._blob_service", return_value=fake_svc
+        ):
+            ibc.return_value.authenticate.return_value = fake_record
+            ar_cls.deserialize.return_value = fake_record
+
+            # Login menulis auth record & melaporkan status terhubung + username + subscription_id
+            st = login_azure_interactive("stnfpkel3ev1212")
+            self.assertTrue(auth_file.is_file())
+            self.assertTrue(st["connected"])
+            self.assertTrue(st["has_cached_login"])
+            self.assertEqual(st["auth_source"], "cached_browser")
+            self.assertEqual(st["username"], "5027241036@student.its.ac.id")
+            self.assertEqual(st["subscription_id"], DEFAULT_SUBSCRIPTION_ID)
+            self.assertEqual(st["resource_groups"], {"app": "rg-nfp-app", "evidence": "rg-nfp-evidence"})
+
+            # CLI `nfp azure status` mencetak JSON status valid
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli_main(["azure", "status", "--account", "stnfpkel3ev1212"])
+            self.assertEqual(code, 0)
+            parsed = json.loads(out.getvalue())
+            self.assertEqual(parsed["storage_account"], "stnfpkel3ev1212")
+
+            # Logout menghapus cache auth record
+            st_after = logout_azure("stnfpkel3ev1212")
+            self.assertFalse(auth_file.exists())
+            self.assertFalse(st_after["has_cached_login"])
+
+    def test_upload_evidence_to_azure_enforces_worm_confirm_and_no_overwrite(self):
+        pcap, _ = _make_tiny_pcap(self.root / "bukti_uji.pcap")
+
+        # Wajib menolak bila confirm_worm tidak True
+        with self.assertRaisesRegex(ValueError, "WORM"):
+            upload_evidence_to_azure(pcap, "kasus-worm", confirm_worm=False)
+
+        # Menolak ekstensi bukan .pcap/.pcapng
+        txt = self.root / "catatan.txt"
+        txt.write_text("bukan pcap", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "pcap"):
+            upload_evidence_to_azure(txt, "kasus-worm", confirm_worm=True)
+
+        fake_svc = mock.Mock()
+        ev_cc = mock.Mock()
+        fake_svc.get_container_client.return_value = ev_cc
+
+        # Tolak tegas case_slug traversal/kosong/berkarakter tidak aman (tanpa mutasi diam-diam!)
+        with mock.patch("nfp.azure_client._blob_service", return_value=fake_svc):
+            for bad_slug in ("../escape", "a/b", "a\\b", "..", "", "   ", "-leading", "Kasus Uji 01!"):
+                with self.subTest(bad_slug=bad_slug):
+                    with self.assertRaises(ValueError):
+                        upload_evidence_to_azure(pcap, bad_slug, account="stnfpkel3ev1212", confirm_worm=True)
+
+            # Tolak tegas nama berkas bukti yang tidak aman (spasi/simbol/traversal '..')
+            bad_space, _ = _make_tiny_pcap(self.root / "bad name!.pcap")
+            bad_dots, _ = _make_tiny_pcap(self.root / "ev..cap.pcap")
+            for bad_file in (bad_space, bad_dots):
+                with self.subTest(bad_file=bad_file.name):
+                    with self.assertRaises(ValueError):
+                        upload_evidence_to_azure(bad_file, "kasus-worm", account="stnfpkel3ev1212", confirm_worm=True)
+
+            # Simulasikan nama berkas dengan '?' (tidak bisa dibuat di NTFS tapi tetap harus ditolak bila lewat Path mock)
+            fake_qpath = mock.Mock()
+            fake_qpath.resolve.return_value = fake_qpath
+            fake_qpath.is_file.return_value = True
+            fake_qpath.stat.return_value = mock.Mock(st_size=64)
+            fake_qpath.name = "bad name?.pcap"
+            with mock.patch("nfp.azure_client.Path", return_value=fake_qpath):
+                with self.assertRaises(ValueError):
+                    upload_evidence_to_azure("bad name?.pcap", "kasus-worm", account="stnfpkel3ev1212", confirm_worm=True)
+
+            # Pastikan SDK upload belum pernah dipanggil oleh satu pun input buruk di atas
+            ev_cc.upload_blob.assert_not_called()
+
+            res = upload_evidence_to_azure(pcap, "Kasus-Uji-01", account="stnfpkel3ev1212", confirm_worm=True)
+
+        self.assertEqual(res["blob"], "evidence/Kasus-Uji-01/bukti_uji.pcap")
+        self.assertEqual(res["sha256"], sha256_file(pcap))
+        self.assertEqual(res["worm_locked_days"], 20)
+        ev_cc.upload_blob.assert_called_once()
+        _, kwargs = ev_cc.upload_blob.call_args
+        self.assertIs(kwargs["overwrite"], False)
+        self.assertEqual(kwargs["metadata"]["sha256"], sha256_file(pcap))
 
 
 if __name__ == "__main__":
