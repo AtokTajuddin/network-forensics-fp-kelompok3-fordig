@@ -1,9 +1,12 @@
-"""Antarmuka baris perintah: `nfp verify`, `nfp report`, `nfp triage`, dan `nfp ask`; `run` menyusul saat integrasi."""
+"""Antarmuka baris perintah: `nfp collect`, `nfp extract`, `nfp verify`, `nfp report`, `nfp triage`, dan `nfp ask`;
+`run` menyusul saat integrasi."""
 import argparse
 import sys
 from pathlib import Path
 
 from nfp.agent.cli import register_commands
+from nfp.collect.cli import register_commands as register_collect
+from nfp.extract.cli import register_commands as register_extract
 from nfp.protect import CustodyError, CustodyLog, verify_case
 
 
@@ -57,6 +60,9 @@ def main(argv=None):
         sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(prog="nfp")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    register_collect(sub)
+    register_extract(sub)
 
     v = sub.add_parser("verify", help="cek integritas bukti, artefak, dan custody.jsonl")
     v.add_argument("--case", required=True, type=Path, help="direktori kasus")
