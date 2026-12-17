@@ -1,5 +1,8 @@
 """Harness evaluasi otomatis Modul 4 terhadap answer_key.yaml.
 
+Menghitung pencocokan 1-ke-1 (TP, FP, FN, Precision, Recall, F1), merekonsiliasi
+documented_false_positives, dan menggagalkan evaluasi bila ada FN atau FP tak terduga.
+
 Contoh penggunaan:
     $env:PYTHONPATH="src"; python tests/eval/evaluate.py --synthetic
     $env:PYTHONPATH="src"; python tests/eval/evaluate.py --cases-dir path/ke/kasus --key tests/eval/answer_key.yaml
@@ -67,29 +70,93 @@ def load_answer_key(path: Path) -> list[dict]:
     return cases
 
 
-def evaluate_case(case_dir: Path, expected: list[dict], cfg, watchlist) -> dict:
-    """Bandingkan keluaran run_detectors() dengan daftar expected_alerts."""
+def _strip_port(endpoint: str) -> str:
+    if endpoint.startswith("[") and "]" in endpoint:
+        return endpoint[1:].split("]", 1)[0]
+    return endpoint.split(":", 1)[0] if endpoint.count(":") == 1 else endpoint
+
+
+def _alert_matches_spec(alert: dict, spec: dict) -> bool:
+    if spec.get("type") and alert.get("type") != spec["type"]:
+        return False
+    if spec.get("src") and alert.get("src") != spec["src"]:
+        return False
+    if spec.get("dst") and alert.get("dst") != spec["dst"]:
+        return False
+    if spec.get("host"):
+        target_host = spec["host"]
+        if target_host not in (_strip_port(str(alert.get("src", ""))), _strip_port(str(alert.get("dst", "")))):
+            return False
+    if spec.get("attack") and spec["attack"] not in alert.get("attack", []):
+        return False
+    reasons_text = " ".join(str(r) for r in alert.get("reasons", [])).lower()
+    if spec.get("domain") and str(spec["domain"]).lower() not in reasons_text:
+        return False
+    if spec.get("sha256") and str(spec["sha256"]).lower() not in reasons_text:
+        return False
+    return True
+
+
+def _metrics(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    precision = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 1.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    return precision, recall, f1
+
+
+def evaluate_case(
+    case_dir: Path,
+    expected: list[dict],
+    cfg,
+    watchlist,
+    *,
+    documented_fps: list[dict] | None = None,
+) -> dict:
+    """Bandingkan keluaran run_detectors() dengan expected_alerts (pencocokan 1-ke-1) dan documented_false_positives."""
     alerts = run_detectors(case_dir, config=cfg, ja4_watchlist=watchlist)
-    matched = []
-    missed = []
+    matched: list[dict] = []
+    missed: list[dict] = []
+    used_alert_indices: set[int] = set()
 
     for exp in expected:
-        found = any(
-            a["type"] == exp.get("type")
-            and (not exp.get("src") or a["src"] == exp["src"])
-            and (not exp.get("dst") or a["dst"] == exp["dst"])
-            and (not exp.get("attack") or exp["attack"] in a.get("attack", []))
-            for a in alerts
+        hit_idx = next(
+            (i for i, a in enumerate(alerts) if i not in used_alert_indices and _alert_matches_spec(a, exp)),
+            None,
         )
-        if found:
+        if hit_idx is not None:
+            used_alert_indices.add(hit_idx)
             matched.append(exp)
         else:
             missed.append(exp)
 
+    doc_fp_specs = list(documented_fps or [])
+    reconciled_fps: list[dict] = []
+    unexpected_fps: list[dict] = []
+    for i, a in enumerate(alerts):
+        if i in used_alert_indices:
+            continue
+        if any(_alert_matches_spec(a, fp_spec) for fp_spec in doc_fp_specs):
+            reconciled_fps.append(a)
+        else:
+            unexpected_fps.append(a)
+
+    tp = len(matched)
+    fp = len(unexpected_fps)
+    fn = len(missed)
+    precision, recall, f1 = _metrics(tp, fp, fn)
+
     return {
         "total_detected": len(alerts),
-        "matched": len(matched),
+        "matched": tp,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
         "missed": missed,
+        "documented_fps": reconciled_fps,
+        "unexpected_fps": unexpected_fps,
         "alerts": alerts,
     }
 
@@ -103,10 +170,16 @@ def evaluate_all(cases_dir: Path, key_path: Path, config_path: Path | None = Non
 
     for spec in specs:
         cdir = cases_dir / spec["name"]
-        res = evaluate_case(cdir, spec.get("expected_alerts", []), cfg, watchlist)
+        res = evaluate_case(
+            cdir,
+            spec.get("expected_alerts", []),
+            cfg,
+            watchlist,
+            documented_fps=spec.get("documented_false_positives", []),
+        )
         res["name"] = spec["name"]
         results.append(res)
-        if res["missed"]:
+        if res["missed"] or res["unexpected_fps"]:
             all_ok = False
     return all_ok, results
 
@@ -133,12 +206,20 @@ def main() -> int:
             parser.error("Gunakan --synthetic atau tentukan --cases-dir")
         ok, results = evaluate_all(args.cases_dir, args.key, args.config)
 
+    tot_tp = tot_fp = tot_fn = 0
     for r in results:
-        status = "OK" if not r["missed"] else "GAGAL"
-        print(f"[{status}] {r['name']}: cocok {r['matched']} | terdeteksi {r['total_detected']} | terlewat {len(r['missed'])}")
+        tot_tp += r["tp"]
+        tot_fp += r["fp"]
+        tot_fn += r["fn"]
+        status = "OK" if (not r["missed"] and not r["unexpected_fps"]) else "GAGAL"
+        print(
+            f"[{status}] {r['name']}: TP={r['tp']} FP={r['fp']} FN={r['fn']} "
+            f"(docFP={len(r['documented_fps'])}) P={r['precision']:.2f} R={r['recall']:.2f} F1={r['f1']:.2f}"
+        )
+    p, rec, f1 = _metrics(tot_tp, tot_fp, tot_fn)
+    print(f"TOTAL: TP={tot_tp} FP={tot_fp} FN={tot_fn} | Precision={p:.2f} Recall={rec:.2f} F1={f1:.2f}")
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
