@@ -28,6 +28,8 @@ STORAGE_SCOPE = "https://storage.azure.com/.default"
 ARM_SCOPE = "https://management.azure.com/.default"
 ARM_BASE_URL = "https://management.azure.com"
 WORKBENCH_NAMES = ("wb-arya", "wb-atha", "wb-nisrina", "wb-oscar")
+ALLOWED_WORKBENCHES = WORKBENCH_NAMES
+ALLOWED_EXEC_COMMANDS = ("/bin/bash", "/bin/sh")
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
 SAFE_BLOB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -720,6 +722,162 @@ def _arm_get_json(url: str, token: str, *, timeout: int = 10) -> dict:
         raw = resp.read(2 * 1024 * 1024)
     parsed = json.loads(raw.decode("utf-8", errors="replace"))
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _arm_post_json(
+    url: str,
+    token: str,
+    payload: dict | None = None,
+    *,
+    timeout: int = 25,
+) -> tuple[int, dict]:
+    """Kirim POST ke Azure ARM REST API menggunakan stdlib urllib.request."""
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "nfp-forensics-client/1.0",
+        "Content-Length": str(len(body)),
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        raw = resp.read(1024 * 1024)
+    if not raw.strip():
+        return int(status), {}
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return int(status), {}
+    return int(status), parsed if isinstance(parsed, dict) else {}
+
+
+def _validate_workbench_name(workbench: str) -> str:
+    if not isinstance(workbench, str):
+        raise ValueError("Nama workbench wajib berupa string.")
+    wb = workbench.strip()
+    if wb not in ALLOWED_WORKBENCHES:
+        raise ValueError(
+            f"Workbench tidak diizinkan: {workbench!r}. "
+            f"Hanya diizinkan: {', '.join(ALLOWED_WORKBENCHES)}."
+        )
+    return wb
+
+
+def _arm_access_token() -> str:
+    if not AZURE_SDK_INSTALLED:
+        raise RuntimeError("Paket azure-storage-blob dan azure-identity belum terpasang.")
+    cred, _, _, _ = _build_credential()
+    return str(cred.get_token(ARM_SCOPE).token)
+
+
+def _workbench_base_url(workbench: str) -> str:
+    return (
+        f"{ARM_BASE_URL}/subscriptions/{DEFAULT_SUBSCRIPTION_ID}"
+        f"/resourceGroups/{DEFAULT_RESOURCE_GROUP_APP}"
+        f"/providers/Microsoft.ContainerInstance/containerGroups/{workbench}"
+    )
+
+
+def get_workbench_state(workbench: str = "wb-arya", *, timeout: int = 12) -> dict:
+    """Ambil status ringkas satu Container Group workbench ACI untuk polling Running/Stopped."""
+    wb = _validate_workbench_name(workbench)
+    token = _arm_access_token()
+    cg = _arm_get_json(f"{_workbench_base_url(wb)}?api-version=2023-05-01", token, timeout=timeout)
+    props = cg.get("properties") if isinstance(cg.get("properties"), dict) else {}
+    inst = props.get("instanceView") if isinstance(props.get("instanceView"), dict) else {}
+    containers = props.get("containers") if isinstance(props.get("containers"), list) else []
+    c0 = containers[0] if containers and isinstance(containers[0], dict) else {}
+    c0_props = c0.get("properties") if isinstance(c0.get("properties"), dict) else {}
+    c0_iv = c0_props.get("instanceView") if isinstance(c0_props.get("instanceView"), dict) else {}
+    cur_state = c0_iv.get("currentState") if isinstance(c0_iv.get("currentState"), dict) else {}
+    prev_state = c0_iv.get("previousState") if isinstance(c0_iv.get("previousState"), dict) else {}
+    state_src = cur_state if cur_state else prev_state
+    container_state = str(state_src.get("state") or "Unknown")
+    group_state = str(inst.get("state") or container_state)
+    return {
+        "ok": True,
+        "workbench": wb,
+        "provisioning_state": str(props.get("provisioningState") or "Unknown"),
+        "group_state": group_state,
+        "container_name": str(c0.get("name") or "workbench"),
+        "container_state": container_state,
+        "running": container_state.lower() == "running",
+        "exit_code": state_src.get("exitCode"),
+        "start_time": state_src.get("startTime"),
+        "finish_time": state_src.get("finishTime"),
+    }
+
+
+def start_azure_workbench(workbench: str = "wb-arya", *, timeout: int = 30) -> dict:
+    """Mulai Container Group workbench ACI melalui Azure ARM POST /start."""
+    wb = _validate_workbench_name(workbench)
+    token = _arm_access_token()
+    url = f"{_workbench_base_url(wb)}/start?api-version=2023-05-01"
+    status_code, _ = _arm_post_json(url, token, None, timeout=timeout)
+    return {
+        "ok": True,
+        "workbench": wb,
+        "status": "starting",
+        "http_status": status_code,
+    }
+
+
+def stop_azure_workbench(workbench: str = "wb-arya", *, timeout: int = 30) -> dict:
+    """Hentikan Container Group workbench ACI (biaya $0) melalui Azure ARM POST /stop."""
+    wb = _validate_workbench_name(workbench)
+    token = _arm_access_token()
+    url = f"{_workbench_base_url(wb)}/stop?api-version=2023-05-01"
+    status_code, _ = _arm_post_json(url, token, None, timeout=timeout)
+    return {
+        "ok": True,
+        "workbench": wb,
+        "status": "stopping",
+        "http_status": status_code,
+    }
+
+
+def request_azure_workbench_exec(
+    workbench: str = "wb-arya",
+    *,
+    command: str = "/bin/bash",
+    rows: int = 24,
+    cols: int = 120,
+    timeout: int = 20,
+) -> dict:
+    """Minta kredensial WebSocket PTY sementara ACI exec (server-side only; jangan log password/URI)."""
+    wb = _validate_workbench_name(workbench)
+    if not isinstance(command, str) or command.strip() not in ALLOWED_EXEC_COMMANDS:
+        raise ValueError(
+            f"Perintah exec tidak diizinkan: {command!r}. "
+            f"Hanya diizinkan: {', '.join(ALLOWED_EXEC_COMMANDS)}."
+        )
+    cmd = command.strip()
+    safe_rows = max(8, min(int(rows), 200))
+    safe_cols = max(40, min(int(cols), 400))
+    token = _arm_access_token()
+    url = f"{_workbench_base_url(wb)}/containers/workbench/exec?api-version=2023-05-01"
+    _, data = _arm_post_json(
+        url,
+        token,
+        {"command": cmd, "terminalSize": {"rows": safe_rows, "cols": safe_cols}},
+        timeout=timeout,
+    )
+    ws_uri = str(data.get("webSocketUri") or "")
+    pw = str(data.get("password") or "")
+    if not ws_uri or not pw:
+        raise RuntimeError(
+            f"Azure ARM exec untuk {wb} tidak mengembalikan webSocketUri/password "
+            "(pastikan container berstatus Running)."
+        )
+    return {
+        "ok": True,
+        "workbench": wb,
+        "webSocketUri": ws_uri,
+        "password": pw,
+    }
 
 
 def _fetch_active_blob_rules(acct: str, *, timeout: int = 8) -> dict:

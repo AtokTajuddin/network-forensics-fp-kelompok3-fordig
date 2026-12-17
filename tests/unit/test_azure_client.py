@@ -13,10 +13,14 @@ from nfp.azure_client import (
     DEFAULT_SUBSCRIPTION_ID,
     azure_status,
     get_azure_workbench_telemetry,
+    get_workbench_state,
     import_azure_case,
     list_azure_cases,
     login_azure_interactive,
     logout_azure,
+    request_azure_workbench_exec,
+    start_azure_workbench,
+    stop_azure_workbench,
     upload_evidence_to_azure,
     verify_stix_bundle,
 )
@@ -450,6 +454,82 @@ class AzureClientAndWorkbenchTest(unittest.TestCase):
             off = get_azure_workbench_telemetry("stnfpkel3ev1212")
         self.assertFalse(off["connected"])
         self.assertIn("Not logged in", off["error"])
+
+    def test_workbench_aci_start_stop_exec_state_and_allowlists(self):
+        # 1. Allowlist ketat workbench menolak nama ilegal
+        for bad_wb in ("wb-evil", "../wb-arya", "job-nfp", "", "wb-arya;rm"):
+            with self.subTest(bad_wb=bad_wb):
+                with self.assertRaises(ValueError):
+                    start_azure_workbench(bad_wb)
+                with self.assertRaises(ValueError):
+                    stop_azure_workbench(bad_wb)
+                with self.assertRaises(ValueError):
+                    request_azure_workbench_exec(bad_wb)
+                with self.assertRaises(ValueError):
+                    get_workbench_state(bad_wb)
+
+        # 2. Allowlist ketat command exec menolak perintah ilegal
+        for bad_cmd in ("/bin/bash -c id", "rm -rf /", "python3", ""):
+            with self.subTest(bad_cmd=bad_cmd):
+                with self.assertRaises(ValueError):
+                    request_azure_workbench_exec("wb-arya", command=bad_cmd)
+
+        # 3. Verifikasi panggilan POST ARM /start, /stop, /exec dan GET state
+        calls = []
+
+        def fake_post(url, token, payload=None, *, timeout=25):
+            calls.append((url, token, payload))
+            if url.endswith("/exec?api-version=2023-05-01"):
+                return 200, {"webSocketUri": "wss://aci.example/ws", "password": "ephemeral-secret"}
+            return 204, {}
+
+        fake_cg = {
+            "properties": {
+                "provisioningState": "Succeeded",
+                "instanceView": {"state": "Running"},
+                "containers": [
+                    {
+                        "name": "workbench",
+                        "properties": {
+                            "instanceView": {
+                                "currentState": {
+                                    "state": "Running",
+                                    "startTime": "2026-12-17T15:00:00Z",
+                                }
+                            }
+                        },
+                    }
+                ],
+            }
+        }
+
+        with mock.patch("nfp.azure_client._arm_access_token", return_value="arm-tok"), mock.patch(
+            "nfp.azure_client._arm_post_json", side_effect=fake_post
+        ), mock.patch("nfp.azure_client._arm_get_json", return_value=fake_cg):
+            st_start = start_azure_workbench("wb-arya")
+            self.assertEqual(st_start["ok"], True)
+            self.assertEqual(st_start["workbench"], "wb-arya")
+            self.assertEqual(st_start["status"], "starting")
+
+            st_state = get_workbench_state("wb-arya")
+            self.assertTrue(st_state["ok"])
+            self.assertTrue(st_state["running"])
+            self.assertEqual(st_state["container_state"], "Running")
+
+            st_exec = request_azure_workbench_exec("wb-arya", command="/bin/bash", rows=30, cols=110)
+            self.assertTrue(st_exec["ok"])
+            self.assertEqual(st_exec["workbench"], "wb-arya")
+            self.assertEqual(st_exec["webSocketUri"], "wss://aci.example/ws")
+            self.assertEqual(st_exec["password"], "ephemeral-secret")
+
+            st_stop = stop_azure_workbench("wb-arya")
+            self.assertTrue(st_stop["ok"])
+            self.assertEqual(st_stop["status"], "stopping")
+
+        self.assertIn("/containerGroups/wb-arya/start?api-version=2023-05-01", calls[0][0])
+        self.assertIn("/containerGroups/wb-arya/containers/workbench/exec?api-version=2023-05-01", calls[1][0])
+        self.assertEqual(calls[1][2], {"command": "/bin/bash", "terminalSize": {"rows": 30, "cols": 110}})
+        self.assertIn("/containerGroups/wb-arya/stop?api-version=2023-05-01", calls[2][0])
 
 
 if __name__ == "__main__":

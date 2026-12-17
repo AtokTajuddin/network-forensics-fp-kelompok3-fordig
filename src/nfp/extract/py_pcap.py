@@ -55,6 +55,48 @@ LAN_NETS = (
 )
 
 
+_XOR_0X5A_TABLE = bytes(b ^ 0x5A for b in range(256))
+_EXEC_SNIFF_MIMES = frozenset({"application/x-dosexec", "application/x-executable"})
+
+
+def _sniff_magic_mime(data: bytes) -> str:
+    """Deteksi tipe berkas primer berdasarkan magic bytes (menangkap masquerading ekstensi/MIME)."""
+    if len(data) >= 64 and data.startswith(b"MZ"):
+        return "application/x-dosexec"
+    if len(data) >= 4 and data.startswith(b"\x7fELF"):
+        return "application/x-executable"
+    if len(data) >= 5 and data.startswith(b"%PDF-"):
+        return "application/pdf"
+    if len(data) >= 4 and data.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    return ""
+
+
+def _write_quarantine_file(path: Path, body_bytes: bytes, *, sniffed_mime: str = "") -> str:
+    """Tulis objek HTTP ke berkas karantina secara aman dari eksekusi maupun blokir OS/AV.
+
+    Biner eksekusi (PE MZ / ELF) langsung dinetralkan dengan header 'NFPQ' + XOR 0x5A
+    sebelum menyentuh disk agar tidak dieksekusi tak sengaja atau dikunci Windows Defender
+    saat proses hashing custody.jsonl; berkas lain dicoba tulis mentah + uji baca-balik,
+    dengan fallback otomatis ke XOR 0x5A bila OS/AV menolak akses.
+    """
+    if sniffed_mime in _EXEC_SNIFF_MIMES:
+        path.write_bytes(b"NFPQ" + body_bytes.translate(_XOR_0X5A_TABLE))
+        return "xor-0x5a"
+    try:
+        path.write_bytes(body_bytes)
+        with path.open("rb") as fh:
+            fh.read(16)
+        return "raw"
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        path.write_bytes(b"NFPQ" + body_bytes.translate(_XOR_0X5A_TABLE))
+        return "xor-0x5a"
+
+
 def _utc_iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -958,33 +1000,41 @@ def extract_python(
                         uri_name = Path(req["uri"].split("?", 1)[0]).name
                         fname = resp["filename"] or uri_name or f"{fuid}.bin"
                         qname = f"{fuid}.bin.quarantine"
-                        (obj_dir / qname).write_bytes(body_bytes)
-                        files_records.append(
-                            {
-                                "ts": resp["ts"],
-                                "fuid": fuid,
-                                "tx_hosts": [flow["resp_h"]],
-                                "rx_hosts": [flow["orig_h"]],
-                                "conn_uids": [flow["uid"]],
-                                "source": "HTTP",
-                                "mime_type": resp["mime_type"] or "application/octet-stream",
-                                "filename": fname,
-                                "seen_bytes": len(body_bytes),
-                                "sha256": digest,
-                            }
-                        )
-                        http_objects.append(
-                            {
-                                "zeek_uid": flow["uid"],
-                                "sha256": digest,
-                                "filename": fname,
-                                "quarantine_file": qname,
-                                "mime_type": resp["mime_type"] or "application/octet-stream",
-                                "size_bytes": len(body_bytes),
-                                "uri": req["uri"],
-                                "decrypted_tls": False,
-                            }
-                        )
+                        http_mime = resp["mime_type"] or ""
+                        sniffed_mime = _sniff_magic_mime(body_bytes)
+                        q_encoding = _write_quarantine_file(obj_dir / qname, body_bytes, sniffed_mime=sniffed_mime)
+                        if sniffed_mime in _EXEC_SNIFF_MIMES:
+                            effective_mime = sniffed_mime
+                        else:
+                            effective_mime = http_mime or sniffed_mime or "application/octet-stream"
+                        file_rec = {
+                            "ts": resp["ts"],
+                            "fuid": fuid,
+                            "tx_hosts": [flow["resp_h"]],
+                            "rx_hosts": [flow["orig_h"]],
+                            "conn_uids": [flow["uid"]],
+                            "source": "HTTP",
+                            "mime_type": effective_mime,
+                            "filename": fname,
+                            "seen_bytes": len(body_bytes),
+                            "sha256": digest,
+                        }
+                        obj_rec = {
+                            "zeek_uid": flow["uid"],
+                            "sha256": digest,
+                            "filename": fname,
+                            "quarantine_file": qname,
+                            "mime_type": effective_mime,
+                            "size_bytes": len(body_bytes),
+                            "uri": req["uri"],
+                            "decrypted_tls": False,
+                            "quarantine_encoding": q_encoding,
+                        }
+                        if http_mime and http_mime != effective_mime:
+                            file_rec["http_mime_type"] = http_mime
+                            obj_rec["http_mime_type"] = http_mime
+                        files_records.append(file_rec)
+                        http_objects.append(obj_rec)
                     hrow = {
                         "ts": req["ts"],
                         "uid": flow["uid"],
