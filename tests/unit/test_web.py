@@ -1,0 +1,536 @@
+"""Unit and HTTP integration tests for the local Network Forensics Web Studio."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import struct
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+
+from nfp.web import create_server
+from nfp.web.server import CASE_ID_RE, SKIP_DIR_NAMES, SKIP_DIR_PREFIXES, _read_packets_sqlite, _safe_slug, discover_cases
+
+
+def _http_request(url: str, *, method: str = "GET", data: bytes | None = None, headers: dict[str, str] | None = None):
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read()
+
+
+def _build_minimal_pcap_bytes() -> bytes:
+    """Build a valid tiny little-endian PCAP with one Ethernet/IPv4/UDP DNS-like frame."""
+    # Global header: magic, major=2, minor=4, thiszone=0, sigfigs=0, snaplen=65535, network=1 (Ethernet)
+    ghdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\x08\x00"
+    # Minimal 20-byte IPv4 header (10.0.0.5 -> 192.0.2.53, proto=17 UDP, total_len=28)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28, 1, 0, 64, 17, 0, bytes([10, 0, 0, 5]), bytes([192, 0, 2, 53]))
+    # Minimal 8-byte UDP header (51515 -> 53, len=8)
+    udp = struct.pack("!HHHH", 51515, 53, 8, 0)
+    pkt = eth + ip + udp
+    phdr = struct.pack("<IIII", 1764558841, 1000, len(pkt), len(pkt))
+    return ghdr + phdr + pkt
+
+
+def _multipart_body(boundary: str, fields: dict[str, str], files: dict[str, tuple[str, bytes]]) -> tuple[bytes, str]:
+    parts: list[bytes] = []
+    b = boundary.encode("ascii")
+    for k, v in fields.items():
+        parts.append(
+            b"--" + b + b"\r\n"
+            + f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8")
+            + v.encode("utf-8")
+            + b"\r\n"
+        )
+    for k, (fname, payload) in files.items():
+        parts.append(
+            b"--" + b + b"\r\n"
+            + f'Content-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'.encode("utf-8")
+            + b"Content-Type: application/octet-stream\r\n\r\n"
+            + payload
+            + b"\r\n"
+        )
+    parts.append(b"--" + b + b"--\r\n")
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+class TestWebStudioServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cases_dir = Path(self._tmp.name) / "cases"
+        self.cases_dir.mkdir(parents=True, exist_ok=True)
+        self.server = create_server(host="127.0.0.1", port=0, cases_dir=self.cases_dir)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = self.server.url
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    def _run_synthetic_case(self, name: str = "unit-demo") -> str:
+        payload = json.dumps({"demo_synthetic": True, "case_name": name, "ai_mode": "off"}).encode("utf-8")
+        status, _, body = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 202, body.decode("utf-8", errors="replace"))
+        job = json.loads(body)
+        job_id = job["job_id"]
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            st, _, jbody = _http_request(f"{self.base}/api/jobs/{job_id}")
+            self.assertEqual(st, 200)
+            current = json.loads(jbody)
+            if current["status"] in ("completed", "failed"):
+                self.assertEqual(current["status"], "completed", f"Job failed: {current.get('error')}")
+                return current["case_id"]
+            time.sleep(0.1)
+        self.fail("Synthetic demo job timed out.")
+
+    def test_static_assets_csp_and_offline_guarantees(self) -> None:
+        for path, mime_prefix in (
+            ("/", "text/html"),
+            ("/static/styles.css", "text/css"),
+            ("/static/app.js", "application/javascript"),
+        ):
+            status, headers, body = _http_request(f"{self.base}{path}")
+            self.assertEqual(status, 200)
+            self.assertTrue(headers.get("Content-Type", "").startswith(mime_prefix))
+            csp = headers.get("Content-Security-Policy", "")
+            self.assertIn("default-src 'self'", csp)
+            self.assertIn("script-src 'self'", csp)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+            text = body.decode("utf-8")
+            for forbidden in ("fonts.googleapis.com", "unpkg.com", "jsdelivr.net", "cdnjs.cloudflare.com"):
+                self.assertNotIn(forbidden, text)
+
+        # Ensure zero em-dashes or div onclick anti-patterns in UI markup + inline favicon
+        html = _http_request(f"{self.base}/")[2].decode("utf-8")
+        self.assertIn('<html lang="id">', html)
+        self.assertIn('rel="icon"', html)
+        self.assertNotIn("\u2014", html)
+        self.assertNotIn("<div onclick", html.lower())
+
+        # GET /favicon.ico returns 204 No Content (zero 404 console noise)
+        fav_st, _, _ = _http_request(f"{self.base}/favicon.ico")
+        self.assertEqual(fav_st, 204)
+
+    def test_path_traversal_and_invalid_artifacts_blocked(self) -> None:
+        for bad_path in (
+            "/static/../server.py",
+            "/static/%2e%2e/server.py",
+            "/api/cases/..%2fetc",
+            "/api/cases/demo/artifact/../../README.md",
+            "/api/cases/demo/artifact/packets.sqlite",
+            "/static/not-allowed.txt",
+        ):
+            status, _, _ = _http_request(f"{self.base}{bad_path}")
+            self.assertIn(status, (400, 404), f"Expected 400/404 for {bad_path}, got {status}")
+
+    def test_status_endpoint_live_structure(self) -> None:
+        with mock.patch("nfp.web.server.probe_azure", return_value={
+            "sdk_installed": True,
+            "storage_account": "stnfpkel3ev1212",
+            "connected": False,
+            "error": "Tidak ada sesi login Azure",
+        }):
+            status, _, body = _http_request(f"{self.base}/api/status")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertIn("ollama", data)
+        self.assertIn("online", data["ollama"])
+        self.assertIsInstance(data["ollama"]["models"], list)
+        self.assertIn("extractors", data)
+        self.assertTrue(data["extractors"]["python_fallback"])
+        self.assertIn("azure", data)
+        self.assertEqual(data["azure"]["storage_account"], "stnfpkel3ev1212")
+
+    def test_synthetic_demo_full_lifecycle_verify_ask_triage_and_artifacts(self) -> None:
+        case_id = self._run_synthetic_case("unit-lifecycle")
+
+        # 1. GET /api/cases lists the newly created real case
+        st, _, body = _http_request(f"{self.base}/api/cases")
+        self.assertEqual(st, 200)
+        listed = json.loads(body)["cases"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["case_id"], case_id)
+        self.assertEqual(listed[0]["integrity_status"], "LULUS")
+        self.assertTrue(listed[0]["has_pdf"])
+        self.assertTrue(listed[0]["has_html"])
+
+        # 2. GET /api/cases/<id> returns complete real artifacts & 7 nodes
+        st, _, body = _http_request(f"{self.base}/api/cases/{case_id}")
+        self.assertEqual(st, 200)
+        detail = json.loads(body)
+        self.assertEqual(detail["integrity"]["status"], "LULUS")
+        self.assertTrue(detail["integrity"]["closed"])
+        self.assertEqual(len(detail["alerts"]), 4)
+        self.assertTrue(all(a["wireshark_filter"].startswith("frame.number in") for a in detail["alerts"]))
+        self.assertTrue(detail["agent"]["available"])
+        self.assertTrue(detail["agent"]["handoff_verified"])
+        self.assertEqual(detail["agent"]["verified_count"], 3)
+        self.assertEqual(detail["agent"]["rejected_count"], 1)
+        self.assertEqual(len(detail["nodes"]), 7)
+        head = detail["integrity"]["head"]
+        self.assertEqual(len(head), 64)
+
+        # 3. GET /api/cases/<id>/artifact/report.pdf & timeline.html
+        st_pdf, hdr_pdf, pdf_bytes = _http_request(f"{self.base}/api/cases/{case_id}/artifact/report.pdf")
+        self.assertEqual(st_pdf, 200)
+        self.assertEqual(hdr_pdf.get("Content-Type"), "application/pdf")
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+
+        st_html, hdr_html, html_bytes = _http_request(f"{self.base}/api/cases/{case_id}/artifact/timeline.html")
+        self.assertEqual(st_html, 200)
+        self.assertTrue(hdr_html.get("Content-Type", "").startswith("text/html"))
+        self.assertIn(b"<!DOCTYPE html>", html_bytes[:200])
+
+        # Non-allowlisted artifact rejected
+        st_bad, _, _ = _http_request(f"{self.base}/api/cases/{case_id}/artifact/packets.sqlite")
+        self.assertEqual(st_bad, 400)
+
+        # 4. POST /api/cases/<id>/verify with matching & mismatched head
+        st_v, _, v_body = _http_request(
+            f"{self.base}/api/cases/{case_id}/verify",
+            method="POST",
+            data=json.dumps({"head": head}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_v, 200)
+        v_data = json.loads(v_body)
+        self.assertEqual(v_data["integrity"]["status"], "LULUS")
+        self.assertTrue(v_data["handoff_verified"])
+
+        st_vf, _, vf_body = _http_request(
+            f"{self.base}/api/cases/{case_id}/verify",
+            method="POST",
+            data=json.dumps({"head": "0" * 64}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_vf, 200)
+        vf_data = json.loads(vf_body)
+        self.assertEqual(vf_data["integrity"]["status"], "GAGAL")
+        self.assertFalse(vf_data["handoff_verified"])
+
+        # 5. POST /api/cases/<id>/ask (offline mode, verified against closed custody head)
+        st_ask, _, ask_body = _http_request(
+            f"{self.base}/api/cases/{case_id}/ask",
+            method="POST",
+            data=json.dumps({"query": "Apa yang terjadi pada frame 5?", "ai_mode": "off", "head": head}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_ask, 200, ask_body.decode("utf-8", errors="replace"))
+        ask_data = json.loads(ask_body)
+        self.assertEqual(ask_data["mode"], "off")
+        self.assertGreaterEqual(len(ask_data["findings"]), 1)
+        self.assertTrue(any(f["verified"] and f.get("frame_number") == 5 for f in ask_data["findings"]))
+        self.assertNotIn(str(self.cases_dir / case_id), ask_data["session_dir"])
+
+        # 6. POST /api/cases/<id>/triage on closed case writes sibling session & keeps case intact
+        st_tr, _, tr_body = _http_request(
+            f"{self.base}/api/cases/{case_id}/triage",
+            method="POST",
+            data=json.dumps({"ai_mode": "off", "register": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_tr, 200)
+        tr_data = json.loads(tr_body)
+        self.assertFalse(tr_data["registered"])
+        self.assertEqual(tr_data["report"]["mode"], "off")
+
+        # Confirm sealed case still passes verify after ask + triage
+        st_re, _, re_body = _http_request(
+            f"{self.base}/api/cases/{case_id}/verify",
+            method="POST",
+            data=json.dumps({"head": head}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_re, 200)
+        self.assertEqual(json.loads(re_body)["integrity"]["status"], "LULUS")
+
+    def test_nested_case_directory_discovery(self) -> None:
+        # Simulate layout like cases/preview-5b/case/
+        nested_dir = self.cases_dir / "nested-sample" / "case"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "manifest.json").write_text(
+            json.dumps({"file_name": "nested.pcap", "format": "pcap", "packet_count": 3}),
+            encoding="utf-8",
+        )
+        (nested_dir / "alerts.json").write_text("[]", encoding="utf-8")
+        (nested_dir / "hosts.json").write_text("[]", encoding="utf-8")
+
+        st, _, body = _http_request(f"{self.base}/api/cases")
+        self.assertEqual(st, 200)
+        ids = [c["case_id"] for c in json.loads(body)["cases"]]
+        self.assertIn("nested-sample", ids)
+
+        st_d, _, d_body = _http_request(f"{self.base}/api/cases/nested-sample")
+        self.assertEqual(st_d, 200)
+        detail = json.loads(d_body)
+        self.assertEqual(detail["manifest"]["file"], "nested.pcap")
+        self.assertEqual(detail["manifest"]["packets"], 3)
+
+    def test_multipart_pcap_upload_validation_and_real_pipeline_run(self) -> None:
+        # 1. Invalid magic bytes rejected with 400
+        bad_body, bad_ct = _multipart_body(
+            "----NFPBoundaryBad",
+            {"case_name": "bad-upload", "ai_mode": "off", "engine": "python"},
+            {"pcap": ("notapcap.pcap", b"THIS IS NOT A PCAP FILE AT ALL!!!!")},
+        )
+        st_bad, _, err_body = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=bad_body,
+            headers={"Content-Type": bad_ct},
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertIn("PCAP", json.loads(err_body)["error"])
+
+        # 2. Valid minimal PCAP runs through real nfp.pipeline.run_pipeline (engine=python, ai_mode=off)
+        pcap_bytes = _build_minimal_pcap_bytes()
+        ok_body, ok_ct = _multipart_body(
+            "----NFPBoundaryOk",
+            {"case_name": "upload-real", "ai_mode": "off", "engine": "python"},
+            {"pcap": ("sample.pcap", pcap_bytes)},
+        )
+        st_ok, _, job_body = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=ok_body,
+            headers={"Content-Type": ok_ct},
+        )
+        self.assertEqual(st_ok, 202, job_body.decode("utf-8", errors="replace"))
+        job = json.loads(job_body)
+        deadline = time.time() + 25
+        final = None
+        while time.time() < deadline:
+            _, _, jb = _http_request(f"{self.base}/api/jobs/{job['job_id']}")
+            final = json.loads(jb)
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["status"], "completed", f"PCAP pipeline job failed: {final.get('error')}")
+        st_case, _, c_body = _http_request(f"{self.base}/api/cases/{final['case_id']}")
+        self.assertEqual(st_case, 200)
+        c_data = json.loads(c_body)
+        self.assertEqual(c_data["integrity"]["status"], "LULUS")
+        self.assertEqual(c_data["manifest"]["packets"], 1)
+        self.assertTrue(c_data["report"]["has_pdf"])
+        self.assertTrue(c_data["report"]["has_html"])
+
+    def test_azure_endpoints_honest_offline_handling(self) -> None:
+        with mock.patch("nfp.azure_client.list_azure_cases", return_value={
+            "connected": False,
+            "storage_account": "stnfpkel3ev1212",
+            "cases": [],
+            "evidence": [],
+            "error": "CredentialUnavailableError: az login belum dijalankan",
+        }):
+            st, _, body = _http_request(f"{self.base}/api/azure/cases")
+        self.assertEqual(st, 200)
+        data = json.loads(body)
+        self.assertFalse(data["connected"])
+        self.assertEqual(data["cases"], [])
+        self.assertIn("az login", data["hint"])
+        self.assertNotIn("AZURE_STORAGE_CONNECTION_STRING", data["hint"])
+        self.assertNotIn("`", data["hint"])
+
+        # Invalid Azure import case_id rejected with 400
+        st_imp, _, _ = _http_request(
+            f"{self.base}/api/azure/import",
+            method="POST",
+            data=json.dumps({"case_id": "../evil"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_imp, 400)
+
+    def test_forged_5b_claims_suppressed_with_and_without_custody(self) -> None:
+        # 1. Sealed real case with tampered/forged agent_findings.json -> completely suppressed
+        case_id = self._run_synthetic_case("forged-custody")
+        case_dir = self.cases_dir / case_id
+        forged_payload = {
+            "requested_mode": "local",
+            "mode": "local",
+            "status": "ok",
+            "query": None,
+            "tool_calls": 1,
+            "truncated": False,
+            "findings": [
+                {
+                    "verified": True,
+                    "claim": "Klaim palsu yang disisipkan penyerang.",
+                    "citations": ["A-01", "frame 5"],
+                    "tactic": "Command and Control",
+                }
+            ],
+            "trace_sha256": "0" * 64,
+        }
+        (case_dir / "agent_findings.json").write_text(json.dumps(forged_payload), encoding="utf-8")
+
+        st_list, _, list_body = _http_request(f"{self.base}/api/cases")
+        self.assertEqual(st_list, 200)
+        summary = next(c for c in json.loads(list_body)["cases"] if c["case_id"] == case_id)
+        self.assertEqual(summary["verified_count"], 0)
+        self.assertEqual(summary["rejected_count"], 0)
+
+        st_det, _, det_body = _http_request(f"{self.base}/api/cases/{case_id}")
+        self.assertEqual(st_det, 200)
+        detail = json.loads(det_body)
+        self.assertFalse(detail["agent"]["handoff_verified"])
+        self.assertTrue(detail["agent"]["handoff_error"])
+        self.assertEqual(detail["agent"]["findings"], [])
+        self.assertEqual(detail["agent"]["verified_count"], 0)
+        self.assertEqual(detail["agent"]["rejected_count"], 0)
+
+        # 2. Case without custody.jsonl containing citation-less verified=True claim -> downgraded
+        nocust_dir = self.cases_dir / "nocustody-case"
+        nocust_dir.mkdir(parents=True)
+        (nocust_dir / "manifest.json").write_text(json.dumps({"file": "a.pcap", "packets": 1}), encoding="utf-8")
+        (nocust_dir / "alerts.json").write_text("[]", encoding="utf-8")
+        (nocust_dir / "hosts.json").write_text("[]", encoding="utf-8")
+        (nocust_dir / "agent_findings.json").write_text(
+            json.dumps({
+                "mode": "local",
+                "findings": [
+                    {"verified": True, "claim": "Klaim tanpa sitasi.", "citations": []},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        st_nc, _, nc_body = _http_request(f"{self.base}/api/cases/nocustody-case")
+        self.assertEqual(st_nc, 200)
+        nc = json.loads(nc_body)
+        self.assertFalse(nc["agent"]["handoff_verified"])
+        self.assertTrue(nc["agent"]["handoff_error"])
+        self.assertEqual(nc["agent"]["verified_count"], 0)
+        self.assertEqual(nc["agent"]["rejected_count"], 1)
+        self.assertFalse(nc["agent"]["findings"][0]["verified"])
+        self.assertEqual(nc["agent"]["findings"][0]["claim"], "TIDAK TERVERIFIKASI")
+
+    def test_safe_slug_edge_cases_and_discoverability(self) -> None:
+        for raw in ("qa-lab1", "triage-01", "_sample", "test..v2", "runtime", "..."):
+            slug = _safe_slug(raw)
+            self.assertRegex(slug, CASE_ID_RE, f"slug={slug!r} from {raw!r}")
+            self.assertNotIn("..", slug)
+            self.assertNotIn(slug.lower(), SKIP_DIR_NAMES)
+            self.assertFalse(any(slug.lower().startswith(p) for p in SKIP_DIR_PREFIXES), slug)
+            d = self.cases_dir / slug
+            d.mkdir(exist_ok=True)
+            (d / "manifest.json").write_text(json.dumps({"file": "x.pcap", "packets": 1}), encoding="utf-8")
+            self.assertIn(slug, discover_cases(self.cases_dir))
+
+    def test_ipv6_host_alert_count(self) -> None:
+        ipv6_dir = self.cases_dir / "ipv6-case"
+        ipv6_dir.mkdir(parents=True)
+        (ipv6_dir / "manifest.json").write_text(json.dumps({"file": "v6.pcap", "packets": 2}), encoding="utf-8")
+        (ipv6_dir / "hosts.json").write_text(
+            json.dumps([
+                {"ip": "2001:db8::99", "hostname": "V6-CLIENT"},
+                {"ip": "2001:db8::1", "hostname": "V6-GW"},
+            ]),
+            encoding="utf-8",
+        )
+        (ipv6_dir / "alerts.json").write_text(
+            json.dumps([
+                {
+                    "alert_id": "A-V6",
+                    "type": "tls_anomaly",
+                    "severity": "high",
+                    "src": "[2001:db8::99]:8443",
+                    "dst": "[2001:db8::1]:443",
+                    "start_utc": "2026-12-01T00:00:01Z",
+                    "end_utc": "2026-12-01T00:00:02Z",
+                    "zeek_uid": ["Cv6"],
+                    "frame_number": [1],
+                    "reasons": ["IPv6 test"],
+                }
+            ]),
+            encoding="utf-8",
+        )
+        st, _, body = _http_request(f"{self.base}/api/cases/ipv6-case")
+        self.assertEqual(st, 200)
+        hosts = {h["ip"]: h["alerts"] for h in json.loads(body)["extract"]["hosts"]}
+        self.assertEqual(hosts["2001:db8::99"], 1)
+        self.assertEqual(hosts["2001:db8::1"], 1)
+
+    def test_csrf_origin_and_content_type_hardening(self) -> None:
+        # Cross-origin POST rejected with 403
+        st_evil, _, _ = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=b'{"demo_synthetic": true}',
+            headers={
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st_evil, 403)
+
+        # Wrong localhost port Origin rejected with 403
+        st_port, _, _ = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=b'{"demo_synthetic": true}',
+            headers={
+                "Origin": "http://127.0.0.1:1",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st_port, 403)
+
+        # Non-JSON Content-Type on JSON POST rejected with 415
+        st_ct, _, _ = _http_request(
+            f"{self.base}/api/cases/run",
+            method="POST",
+            data=b'{"demo_synthetic": true}',
+            headers={
+                "Origin": self.base,
+                "Content-Type": "text/plain",
+            },
+        )
+        self.assertEqual(st_ct, 415)
+
+        # Missing Content-Type on /verify rejected with 415
+        case_id = self._run_synthetic_case("csrf-ct")
+        st_v415, _, _ = _http_request(
+            f"{self.base}/api/cases/{case_id}/verify",
+            method="POST",
+            data=b"{}",
+            headers={"Origin": self.base},
+        )
+        self.assertEqual(st_v415, 415)
+
+    def test_sqlite_hash_in_path_and_dotted_frame_column(self) -> None:
+        tricky_dir = self.cases_dir / "dir#with#hash"
+        tricky_dir.mkdir(parents=True)
+        db_path = tricky_dir / "packets.sqlite"
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute('CREATE TABLE packets ("frame.number" INTEGER PRIMARY KEY, ts_utc TEXT, src_ip TEXT, dst_ip TEXT)')
+            conn.execute(
+                'INSERT INTO packets VALUES (7, "2026-12-01T00:00:07Z", "10.0.0.1", "192.0.2.1")'
+            )
+        total, rows = _read_packets_sqlite(db_path, limit=10)
+        self.assertEqual(total, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["frame_number"], 7)
+        self.assertEqual(rows[0]["src_ip"], "10.0.0.1")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Network Forensics Studio: Kelompok 3</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='6' fill='%23181A1B'/%3E%3Cpath d='M7 18V10l7 4 7-4v8' fill='none' stroke='%23C8E635' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
+
+  <div class="studio-shell">
+    <nav class="side-rail" aria-label="Navigasi utama">
+      <div class="rail-brand" title="Network Forensics Pipeline Kelompok 3">
+        <svg class="icon-brand" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="23" height="23" rx="6" stroke="currentColor" stroke-width="2"/>
+          <path d="M8 18V10L14 14L20 10V18" stroke="#C8E635" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="14" cy="19" r="1.6" fill="currentColor"/>
+        </svg>
+        <span class="sr-only">Network Forensics Studio</span>
+      </div>
+
+      <div class="rail-nav-group">
+        <button type="button" class="rail-btn is-active" data-view="pipeline" aria-current="page" title="Alur Pipeline">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="4" width="7" height="6" rx="1.5" stroke="currentColor" stroke-width="1.8"/>
+            <rect x="14" y="4" width="7" height="6" rx="1.5" stroke="currentColor" stroke-width="1.8"/>
+            <rect x="14" y="14" width="7" height="6" rx="1.5" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M10 7H14M10 7C12 7 12 17 14 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span class="rail-label">Alur</span>
+        </button>
+
+        <button type="button" class="rail-btn" data-view="timeline" title="Linimasa UTC">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 18H20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M6 14V18M12 10V18M18 6V18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="6" cy="11" r="2" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="12" cy="7" r="2" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="18" cy="4" r="1.5" fill="currentColor"/>
+          </svg>
+          <span class="rail-label">Linimasa</span>
+        </button>
+
+        <button type="button" class="rail-btn" data-view="ask" title="Tanya Jawab AI">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 6.5C4 5.12 5.12 4 6.5 4H17.5C18.88 4 20 5.12 20 6.5V14.5C20 15.88 18.88 17 17.5 17H10L5.5 20.5V17H6.5C5.12 17 4 15.88 4 14.5V6.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M8.5 9.5H15.5M8.5 12.8H13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span class="rail-label">Tanya AI</span>
+        </button>
+
+        <button type="button" class="rail-btn" data-view="azure" title="Azure dan Kasus">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6.5 18H17.5C19.43 18 21 16.43 21 14.5C21 12.71 19.65 11.24 17.92 11.03C17.44 8.17 14.96 6 12 6C8.69 6 6 8.69 6 12C4.34 12.24 3 13.68 3 15.4C3 16.84 4.16 18 5.6 18H6.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <span class="rail-label">Azure</span>
+        </button>
+      </div>
+
+      <div class="rail-footer">
+        <button type="button" class="rail-btn rail-utility" id="rail-btn-run" title="Analisis PCAP Baru">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span class="rail-label">Baru</span>
+        </button>
+        <button type="button" class="rail-btn rail-utility" id="rail-btn-refresh" title="Muat Ulang Data">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M19.5 12A7.5 7.5 0 1 1 17.3 6.7M19.5 4.5V8.5H15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="rail-label">Segarkan</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="studio-body">
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <h1 class="studio-title">Network Forensics Studio</h1>
+          <div class="case-picker-wrap">
+            <label for="case-select" class="sr-only">Pilih kasus forensik aktif</label>
+            <select id="case-select" class="case-select" aria-label="Pilih kasus forensik aktif">
+              <option value="">Memuat daftar kasus...</option>
+            </select>
+          </div>
+        </div>
+
+        <nav class="top-pills" aria-label="Tampilan ruang kerja">
+          <button type="button" class="view-pill is-active" data-view="pipeline" aria-pressed="true">Alur Pipeline</button>
+          <button type="button" class="view-pill" data-view="timeline" aria-pressed="false">Linimasa UTC</button>
+          <button type="button" class="view-pill" data-view="ask" aria-pressed="false">Tanya Jawab AI</button>
+          <button type="button" class="view-pill" data-view="azure" aria-pressed="false">Azure &amp; Kasus</button>
+        </nav>
+
+        <div class="top-bar-right">
+          <div class="runtime-strip" aria-label="Status layanan lokal dan cloud">
+            <span class="runtime-pill" id="pill-ollama">Ollama: memeriksa...</span>
+            <span class="runtime-pill" id="pill-azure">Azure: memeriksa...</span>
+          </div>
+          <button type="button" class="btn-primary" id="btn-open-run">Analisis PCAP Baru</button>
+        </div>
+      </header>
+
+      <main id="main-content" class="studio-main" tabindex="-1">
+        <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+        <!-- VIEW 1: ALUR PIPELINE -->
+        <section id="view-pipeline" class="studio-view" aria-labelledby="pipeline-heading">
+          <h2 id="pipeline-heading" class="sr-only">Alur Pipeline Forensik</h2>
+
+          <div class="summary-strip" id="case-summary-strip" aria-label="Ringkasan kasus aktif">
+            <div class="summary-item">
+              <span class="summary-label">Berkas Bukti</span>
+              <strong class="summary-value" id="sum-file">Memuat...</strong>
+              <span class="summary-meta" id="sum-packets">0 paket</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">Integritas Rantai</span>
+              <strong class="summary-value" id="sum-integrity">Memuat...</strong>
+              <span class="summary-meta mono" id="sum-head">-</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">Deteksi Modul 4</span>
+              <strong class="summary-value" id="sum-alerts">0 alert</strong>
+              <span class="summary-meta" id="sum-hosts">0 host</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">Verifikasi 5b</span>
+              <strong class="summary-value" id="sum-agent">Belum jalan</strong>
+              <span class="summary-meta" id="sum-agent-mode">Mode belum tercatat</span>
+            </div>
+          </div>
+
+          <div class="owner-filter-bar" role="group" aria-label="Filter modul berdasarkan anggota Kelompok 3">
+            <span class="owner-filter-label">Domain Tim:</span>
+            <button type="button" class="filter-chip is-active" data-owner="all" aria-pressed="true">Semua Modul</button>
+            <button type="button" class="filter-chip" data-owner="Atha" aria-pressed="false">Atha: Collect &amp; Extract</button>
+            <button type="button" class="filter-chip" data-owner="Nisrina" aria-pressed="false">Nisrina: Protect &amp; Report</button>
+            <button type="button" class="filter-chip" data-owner="Oscar" aria-pressed="false">Oscar: Detect</button>
+            <button type="button" class="filter-chip" data-owner="Arya" aria-pressed="false">Arya: 5b Agent &amp; Verifier</button>
+          </div>
+
+          <div class="pipeline-workspace">
+            <div class="canvas-stage" aria-label="Kanvas interaktif alur data forensik">
+              <div class="canvas-viewport" id="canvas-viewport">
+                <div class="canvas-empty" id="canvas-empty" hidden>
+                  <h3>Belum ada kasus forensik dimuat</h3>
+                  <p>Unggah rekaman paket PCAP atau jalankan kasus sintetis untuk melihat alur modul, rantai SHA-256, dan verifikasi sitasi secara langsung.</p>
+                  <div class="empty-actions">
+                    <button type="button" class="btn-primary" id="btn-empty-demo">Jalankan Kasus Sintetis</button>
+                    <button type="button" class="btn-outline" id="btn-empty-upload">Unggah PCAP Baru</button>
+                  </div>
+                </div>
+
+                <div class="canvas-world" id="canvas-world">
+                  <svg class="canvas-wires" id="canvas-wires" viewBox="0 0 1220 484" aria-hidden="true"></svg>
+
+                  <button type="button" class="flow-node" data-node="collect" data-owner="Atha" id="node-collect">
+                    <span class="node-port port-right" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">1. Collect</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <strong class="node-title">Akuisisi Bukti</strong>
+                    <span class="node-metric" data-field="metric">-</span>
+                    <span class="node-meta" data-field="subtitle">manifest.json</span>
+                    <span class="node-owner">Atha</span>
+                  </button>
+
+                  <button type="button" class="flow-node" data-node="extract" data-owner="Atha" id="node-extract">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <span class="node-port port-right" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">3. Extract</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <strong class="node-title">Zeek &amp; SQLite</strong>
+                    <span class="node-metric" data-field="metric">-</span>
+                    <span class="node-meta" data-field="subtitle">zeek/*.log, hosts.json</span>
+                    <span class="node-owner">Atha</span>
+                  </button>
+
+                  <button type="button" class="flow-node" data-node="detect" data-owner="Oscar" id="node-detect">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <span class="node-port port-right" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">4. Detect</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <strong class="node-title">Deteksi Deterministik</strong>
+                    <span class="node-metric" data-field="metric">-</span>
+                    <span class="node-meta" data-field="subtitle">alerts.json</span>
+                    <span class="node-owner">Oscar</span>
+                  </button>
+
+                  <button type="button" class="flow-node is-selected" data-node="agent" data-owner="Arya" id="node-agent" aria-pressed="true">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <span class="node-port port-right" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">5b. Verifier</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <strong class="node-title">Triage &amp; Citation Gate</strong>
+                    <span class="node-metric" data-field="metric">-</span>
+                    <span class="node-meta" data-field="subtitle">agent_findings.json</span>
+                    <span class="node-owner">Arya</span>
+                  </button>
+
+                  <button type="button" class="flow-node node-branch-pass" data-node="report" data-owner="Nisrina" id="node-report">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">5. Report</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <strong class="node-title">Laporan Luring</strong>
+                    <span class="node-metric" data-field="metric">-</span>
+                    <span class="node-meta" data-field="subtitle">timeline.html &amp; PDF</span>
+                    <span class="node-owner">Nisrina</span>
+                  </button>
+
+                  <button type="button" class="flow-node node-branch-reject" data-node="quarantine" data-owner="Arya" id="node-quarantine">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">Audit 5b</span>
+                      <span class="status-tag tag-fail" data-field="badge">DITOLAK</span>
+                    </div>
+                    <strong class="node-title">Karantina Klaim</strong>
+                    <span class="node-metric" data-field="metric">0 klaim ditolak</span>
+                    <span class="node-meta" data-field="subtitle">TIDAK TERVERIFIKASI</span>
+                    <span class="node-owner">Arya</span>
+                  </button>
+
+                  <button type="button" class="flow-node flow-node-wide" data-node="protect" data-owner="Nisrina" id="node-protect">
+                    <span class="node-port port-top" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">2. Protect: Chain of Custody RFC 3227</span>
+                      <span class="status-tag tag-neutral" data-field="badge">MEMUAT</span>
+                    </div>
+                    <div class="node-wide-body">
+                      <strong class="node-title">Rantai Hash SHA-256</strong>
+                      <span class="node-metric" data-field="metric">-</span>
+                      <span class="node-meta mono" data-field="subtitle">custody.jsonl</span>
+                    </div>
+                    <span class="node-owner">Nisrina</span>
+                  </button>
+
+                  <button type="button" class="flow-node" data-node="azure" data-owner="Atha" id="node-azure">
+                    <span class="node-port port-left" aria-hidden="true"></span>
+                    <div class="node-head">
+                      <span class="node-step">Cloud Vault</span>
+                      <span class="status-tag tag-neutral" data-field="badge">LOKAL</span>
+                    </div>
+                    <strong class="node-title">Azure Blob &amp; STIX</strong>
+                    <span class="node-metric" data-field="metric">stnfpkel3ev1212</span>
+                    <span class="node-meta" data-field="subtitle">WORM Evidence</span>
+                    <span class="node-owner">Atha / Tim</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="canvas-toolbar" role="toolbar" aria-label="Kontrol kanvas alur">
+                <button type="button" class="toolbar-cta" id="btn-canvas-run">
+                  <svg class="icon-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M6 4.5L15.5 10L6 15.5V4.5Z" fill="currentColor"/>
+                  </svg>
+                  <span>Jalankan</span>
+                </button>
+                <button type="button" class="toolbar-btn" id="btn-canvas-verify">Verifikasi Integritas</button>
+                <div class="toolbar-sep" aria-hidden="true"></div>
+                <div class="zoom-controls" aria-label="Skala kanvas">
+                  <button type="button" class="toolbar-icon-btn" id="btn-zoom-out" aria-label="Perkecil kanvas">-</button>
+                  <button type="button" class="toolbar-btn toolbar-zoom-readout" id="btn-zoom-reset" aria-label="Atur ulang skala kanvas">100%</button>
+                  <button type="button" class="toolbar-icon-btn" id="btn-zoom-in" aria-label="Perbesar kanvas">+</button>
+                </div>
+                <div class="toolbar-sep" aria-hidden="true"></div>
+                <div class="toolbar-select-wrap">
+                  <label for="quick-ai-mode" class="sr-only">Mode AI untuk triase cepat</label>
+                  <select id="quick-ai-mode" class="toolbar-select" aria-label="Mode AI untuk triase cepat">
+                    <option value="local">AI: Ollama Lokal</option>
+                    <option value="off">AI: Aturan Luring</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <aside class="inspector-panel" id="inspector-panel" aria-label="Inspektor detail modul">
+              <div class="inspector-header">
+                <div>
+                  <span class="inspector-step" id="inspector-step">Modul 5b</span>
+                  <h3 class="inspector-title" id="inspector-title">Triage &amp; Citation Verifier</h3>
+                </div>
+                <span class="status-tag tag-neutral" id="inspector-badge">MEMUAT</span>
+              </div>
+              <div class="inspector-body" id="inspector-body">
+                <p class="muted-note">Memuat artefak kasus dari server lokal...</p>
+              </div>
+            </aside>
+          </div>
+
+          <!-- PERSISTENT BOTTOM UTC TIMELINE SCRUBBER -->
+          <div class="scrubber-bar" aria-label="Penggeser linimasa UTC kasus aktif">
+            <div class="scrubber-meta">
+              <span class="scrubber-label">Linimasa UTC</span>
+              <span class="scrubber-range mono" id="scrubber-range">Menunggu data...</span>
+            </div>
+            <div class="scrubber-track" id="scrubber-track" role="group" aria-label="Penanda kejadian alert berurutan">
+              <span class="muted-note">Belum ada alert untuk diplot.</span>
+            </div>
+            <div class="scrubber-active" id="scrubber-active">Pilih penanda untuk memeriksa alert</div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: LINIMASA UTC -->
+        <section id="view-timeline" class="studio-view" hidden aria-labelledby="timeline-heading">
+          <div class="section-header">
+            <div>
+              <h2 id="timeline-heading">Linimasa Serangan UTC &amp; Profil Host</h2>
+              <p class="section-subtitle">Seluruh kejadian diurutkan kronologis dalam UTC dan tertaut langsung ke filter paket Wireshark.</p>
+            </div>
+            <div class="section-actions" id="timeline-report-links"></div>
+          </div>
+
+          <div class="filter-panel">
+            <div class="field-group">
+              <label for="tl-severity">Keparahan</label>
+              <select id="tl-severity">
+                <option value="all">Semua tingkat</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="tl-type">Jenis Deteksi</label>
+              <select id="tl-type">
+                <option value="all">Semua jenis</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="tl-host">Host IP</label>
+              <select id="tl-host">
+                <option value="all">Semua host</option>
+              </select>
+            </div>
+            <div class="field-group field-grow">
+              <label for="tl-search">Cari ID, IP, UID, atau teknik</label>
+              <input type="search" id="tl-search" placeholder="Contoh: T1071, 10.0.0.7, CdemoHttp">
+            </div>
+          </div>
+
+          <div class="card-block">
+            <h3 class="block-title">Distribusi Kronologis Alert (UTC)</h3>
+            <div id="tl-swimlanes" class="swimlanes"></div>
+          </div>
+
+          <div class="timeline-grid">
+            <div class="card-block">
+              <h3 class="block-title">Daftar Alert Terdeteksi</h3>
+              <div class="table-scroll">
+                <table class="data-table" id="tl-table">
+                  <thead>
+                    <tr>
+                      <th>Waktu UTC</th>
+                      <th>ID &amp; Jenis</th>
+                      <th>Keparahan</th>
+                      <th>Sumber &amp; Tujuan</th>
+                      <th>MITRE ATT&amp;CK</th>
+                      <th>Filter Wireshark</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tl-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card-block">
+              <h3 class="block-title">Host Terdampak</h3>
+              <div id="tl-hosts-list" class="host-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: TANYA JAWAB AI -->
+        <section id="view-ask" class="studio-view" hidden aria-labelledby="ask-heading">
+          <div class="section-header">
+            <div>
+              <h2 id="ask-heading">Tanya Jawab Forensik Lapisan 5b (Read-Only)</h2>
+              <p class="section-subtitle">Menjalankan <code>nfp ask</code> di folder sesi terpisah di luar kasus agar rantai SHA-256 tetap utuh. Setiap klaim diverifikasi ulang oleh Deterministic Citation Verifier.</p>
+            </div>
+          </div>
+
+          <div class="ask-layout">
+            <div class="card-block ask-composer-card">
+              <h3 class="block-title">Ajukan Pertanyaan Investigasi</h3>
+              <div class="ask-status-banner" id="ask-runtime-note">Memeriksa status Ollama lokal...</div>
+
+              <div class="quick-prompts" aria-label="Contoh pertanyaan cepat">
+                <span class="quick-prompts-label">Contoh cepat:</span>
+                <button type="button" class="prompt-chip" data-prompt="Bagaimana urutan serangan host terdampak pada kasus ini?">Urutan serangan</button>
+                <button type="button" class="prompt-chip" data-prompt="Apa yang terjadi pada frame 5?">Analisis frame 5</button>
+                <button type="button" class="prompt-chip" data-prompt="Sebutkan profil host dan user agent yang terlihat.">Profil host</button>
+                <button type="button" class="prompt-chip" data-prompt="Apakah ada indikator target data atau domain mencurigakan?">Indikator target data</button>
+              </div>
+
+              <form id="ask-form" class="ask-form">
+                <div class="field-group">
+                  <label for="ask-input">Pertanyaan forensik (1 sampai 2000 karakter)</label>
+                  <textarea id="ask-input" rows="3" maxlength="2000" required placeholder="Tulis pertanyaan spesifik mengenai alert, frame, host, atau urutan serangan..."></textarea>
+                </div>
+
+                <div class="ask-options-row">
+                  <div class="field-group">
+                    <label for="ask-ai-mode">Mode Inferensi</label>
+                    <select id="ask-ai-mode">
+                      <option value="local">Ollama Lokal (otomatis fallback ke aturan)</option>
+                      <option value="off">Aturan Luring (deterministik tanpa LLM)</option>
+                    </select>
+                  </div>
+
+                  <div class="checkbox-group">
+                    <input type="checkbox" id="ask-use-head" checked>
+                    <label for="ask-use-head">Kunci verifikasi dengan hash akhir custody.jsonl</label>
+                  </div>
+                </div>
+
+                <div class="ask-submit-row">
+                  <button type="submit" class="btn-primary" id="btn-ask-submit">Analisis dengan Citation Verifier</button>
+                  <span class="muted-note" id="ask-case-indicator">Kasus aktif: -</span>
+                </div>
+              </form>
+            </div>
+
+            <div class="ask-results" id="ask-results" aria-live="polite">
+              <div class="card-block empty-state-card">
+                <h3>Belum ada sesi tanya jawab</h3>
+                <p>Kirim pertanyaan di panel kiri untuk menjalankan agen read-only dan melihat klaim terverifikasi, sitasi bukti, filter Wireshark, serta telemetri inferensi Ollama lokal.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: AZURE & KASUS -->
+        <section id="view-azure" class="studio-view" hidden aria-labelledby="azure-heading">
+          <div class="section-header">
+            <div>
+              <h2 id="azure-heading">Katalog Kasus Lokal &amp; Azure Blob Storage</h2>
+              <p class="section-subtitle">Data langsung dari direktori kasus lokal dan storage account Azure Kelompok 3 tanpa data simulasi palsu.</p>
+            </div>
+            <div class="section-actions">
+              <button type="button" class="btn-outline" id="btn-refresh-catalog">Segarkan Katalog</button>
+              <button type="button" class="btn-primary" id="btn-catalog-run">Analisis PCAP Baru</button>
+            </div>
+          </div>
+
+          <div class="card-block">
+            <div class="card-head-row">
+              <h3 class="block-title">Kasus Lokal Tersedia</h3>
+              <span class="muted-note" id="local-cases-count">0 kasus</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Kasus</th>
+                    <th>Berkas &amp; Paket</th>
+                    <th>Alert</th>
+                    <th>Lapisan 5b</th>
+                    <th>Integritas</th>
+                    <th>Laporan</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="local-cases-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card-block">
+            <div class="card-head-row">
+              <div>
+                <h3 class="block-title">Azure Blob Vault (<span class="mono" id="azure-account-name">stnfpkel3ev1212</span>)</h3>
+                <p class="muted-note">Container <code>evidence</code> (immutable 20 hari) dan <code>cases</code> (STIX 2.1, RFC 3161 TSR, run.json).</p>
+              </div>
+              <button type="button" class="btn-outline" id="btn-refresh-azure">Periksa Koneksi Azure</button>
+            </div>
+            <div id="azure-panel-body" class="azure-panel-body">
+              <p class="muted-note">Memeriksa konektivitas Azure Blob...</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- NATIVE DIALOG: ANALISIS PCAP BARU / DEMO SINTETIS -->
+  <dialog id="run-dialog" class="studio-dialog" aria-labelledby="run-dialog-title">
+    <div class="dialog-header">
+      <h2 id="run-dialog-title">Analisis PCAP Baru</h2>
+      <button type="button" class="dialog-close" id="btn-close-dialog" aria-label="Tutup dialog">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="dialog-tabs" role="tablist" aria-label="Sumber analisis kasus">
+      <button type="button" role="tab" id="tab-upload" class="dialog-tab is-active" aria-selected="true" aria-controls="panel-upload">Unggah PCAP / PCAPNG</button>
+      <button type="button" role="tab" id="tab-demo" class="dialog-tab" aria-selected="false" aria-controls="panel-demo">Kasus Sintetis (1 Klik)</button>
+    </div>
+
+    <div id="panel-upload" class="dialog-panel" role="tabpanel" aria-labelledby="tab-upload">
+      <form id="upload-form" class="dialog-form">
+        <div class="field-group">
+          <label for="upload-pcap">Berkas rekaman paket (.pcap atau .pcapng, maks 250 MB)</label>
+          <input type="file" id="upload-pcap" name="pcap" accept=".pcap,.pcapng,.cap" required>
+        </div>
+        <div class="field-group">
+          <label for="upload-keylog">TLS Key Log opsional (SSLKEYLOGFILE .log / .txt)</label>
+          <input type="file" id="upload-keylog" name="keylog" accept=".log,.txt">
+        </div>
+        <div class="dialog-row-2">
+          <div class="field-group">
+            <label for="upload-case-name">Nama kasus (opsional)</label>
+            <input type="text" id="upload-case-name" name="case_name" placeholder="Contoh: lat-mta-01">
+          </div>
+          <div class="field-group">
+            <label for="upload-engine">Mesin Ekstraktor</label>
+            <select id="upload-engine" name="engine">
+              <option value="auto">Otomatis (Native / Docker / WSL / Python)</option>
+              <option value="native">Native Zeek &amp; tshark</option>
+              <option value="docker">Docker Worker</option>
+              <option value="wsl">WSL</option>
+              <option value="python">Python Pure Fallback</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="upload-ai-mode">Mode Lapisan 5b</label>
+          <select id="upload-ai-mode" name="ai_mode">
+            <option value="local">Ollama Lokal (fallback otomatis ke aturan)</option>
+            <option value="off">Aturan Luring (deterministik)</option>
+          </select>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn-outline" id="btn-cancel-upload">Batal</button>
+          <button type="submit" class="btn-primary" id="btn-submit-upload">Mulai Pipeline Forensik</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="panel-demo" class="dialog-panel" role="tabpanel" aria-labelledby="tab-demo" hidden>
+      <p class="dialog-desc">Menjalankan alur lengkap secara nyata memakai pembangkit artefak sintetis (<code>scripts/demo_agent.py</code>), pencatatan SHA-256 <code>CustodyLog</code>, triase Lapisan 5b dengan Citation Verifier (termasuk 1 alert inkonsisten untuk menguji penolakan), pembuatan <code>timeline.html</code> dan <code>report.pdf</code>, serta penutupan dan verifikasi rantai.</p>
+      <form id="demo-form" class="dialog-form">
+        <div class="dialog-row-2">
+          <div class="field-group">
+            <label for="demo-case-name">Nama kasus demo</label>
+            <input type="text" id="demo-case-name" name="case_name" value="demo-studio" required>
+          </div>
+          <div class="field-group">
+            <label for="demo-ai-mode">Mode Lapisan 5b</label>
+            <select id="demo-ai-mode" name="ai_mode">
+              <option value="local">Ollama Lokal (fallback otomatis ke aturan)</option>
+              <option value="off">Aturan Luring (deterministik)</option>
+            </select>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn-outline" id="btn-cancel-demo">Batal</button>
+          <button type="submit" class="btn-primary" id="btn-submit-demo">Buat &amp; Jalankan Kasus Sintetis</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="job-progress-panel" class="job-progress-panel" hidden aria-live="polite">
+      <div class="job-progress-head">
+        <strong id="job-progress-title">Menjalankan pipeline...</strong>
+        <span class="status-tag tag-info" id="job-progress-status">BERJALAN</span>
+      </div>
+      <ol class="job-steps-list" id="job-steps-list"></ol>
+      <p class="job-error-msg" id="job-error-msg" hidden></p>
+      <div class="dialog-actions" id="job-done-actions" hidden>
+        <button type="button" class="btn-primary" id="btn-open-new-case">Buka Kasus Baru di Studio</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
