@@ -170,11 +170,12 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
 Status implementasi saat ini:
+- `src/nfp/collect/` (Modul 1) dan `src/nfp/extract/` (Modul 3) sudah berjalan lewat `nfp collect` dan `nfp extract`: validasi pcap/pcapng dan key log, salinan kerja, `manifest.json`, log Zeek JSON, `packets.sqlite`, `http_objects/`, dan `hosts.json`. Extract butuh Zeek dan tshark, jadi paling mudah dijalankan di image worker. [Panduan Modul 1 & 3](docs/m1-m3-collect-extract.md) memuat perintah CLI dan cara menguji semuanya, termasuk rule deteksi.
 - `src/nfp/protect/` (Modul 2) dan `nfp verify` sudah berjalan dengan pustaka standar Python.
 - `src/nfp/report/` (Modul 5) sudah menghasilkan `timeline.html` dan `report.pdf` lewat `python -m nfp report --case <direktori>` (memerlukan `pip install -r requirements.txt`; contoh artefak ada di `tests/fixtures/kasus_contoh/`).
 - `src/nfp/agent/` (Lapisan 5b) sudah terhubung pada CLI bersama lewat `nfp triage` dan `nfp ask`. [Panduan triase dan verifikasi sitasi](docs/l5b-triage-agent.md) memuat kontrak data, pengujian, serta integrasi dengan Protect dan Report.
 - Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
-- Modul `collect`, `extract`, `detect`, dan perintah `nfp run` masih menunggu integrasi.
+- Modul `detect` dan perintah `nfp run` masih menunggu integrasi.
 - Selama belum ada paket instalasi, set `PYTHONPATH=src` sebelum menjalankan `python -m nfp`. Uji unit dan integrasi lokal: `python -m unittest discover -s tests/unit` dan `python -m unittest discover -s tests/integration -p test_agent_team.py`.
 
 Untuk menguji Lapisan 5b secara luring dengan data sintetis, jalankan dari akar repo di PowerShell dengan Python 3.11+.
@@ -220,7 +221,7 @@ Mesin virtual gratis Azure for Students (B1s, B2pts v2, B2ats v2) hanya memiliki
 
 ## Struktur Repositori
 
-Struktur berikut mencakup tata letak target untuk empat domain. Modul 2 (Protect), Modul 5 (Report), CLI bersama, dan Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul `collect`, `extract`, dan `detect` di `src/nfp/` menunggu integrasi.
+Struktur berikut mencakup tata letak target untuk empat domain. Modul 1 sampai 3, Modul 5, CLI bersama, dan Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul `detect` di `src/nfp/` menunggu integrasi.
 
 ```text
 network-forensics-fp-kelompok3-fordig/
@@ -246,10 +247,11 @@ network-forensics-fp-kelompok3-fordig/
   schemas/                 # Skema JSON kontrak antarmodul & fixture uji
   tests/
     unit/                  # Uji unit tiap modul
-    integration/           # Pemetaan paket Lapisan 5b dengan log Zeek dan TShark
+    integration/           # Collect + Extract dengan Zeek/tshark, pemetaan paket Lapisan 5b
     eval/                  # Generator PCAP sintetis & evaluasi answer_key.yaml (Oscaryavat)
   scripts/
     demo_agent.py          # Pembangkit artefak sintetis 5b tanpa PCAP atau layanan eksternal
+    make_sample_pcap.py    # Rekaman sintetis (DHCP, NBNS, Kerberos, DNS, HTTP, HTTPS + key log/DSB) untuk uji
     build_proposal_pdf.py  # Skrip pembangkit PDF rencana proyek akhir
   docs/                    # Ringkasan teknis satu halaman per domain modul, diagram arsitektur
     adr/                   # Architecture Decision Records (keputusan desain + alasannya)
