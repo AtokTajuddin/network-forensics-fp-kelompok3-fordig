@@ -47,17 +47,31 @@ def verify_case(case_dir, evidence_dir=None, expected_head=None, require_closed=
 
     # 2. Kumpulkan hash acuan dari baris yang utuh
     evidence, artifacts = {}, {}
-    for e in entries:
+    last_registered, last_rechecked = {}, {}
+    close_idx = len(entries) - 1 if entries and entries[-1]["action"] == "case_closed" else None
+    for idx, e in enumerate(entries):
         if not e["path"] or not e["sha256"]:
             continue
         if e["action"].startswith("evidence_"):
             first = evidence.setdefault(e["path"], e["sha256"])  # acuan bukti = hash PERTAMA
             if e["sha256"] != first:
                 result.problems.append(f"bukti berubah selama pipeline berjalan: {e['path']}")
+            if e["action"] == "evidence_registered":
+                last_registered[e["path"]] = idx
+            elif e["action"] == "evidence_rechecked":
+                if close_idx is None or idx < close_idx:
+                    last_rechecked[e["path"]] = idx
         elif e["action"] == "artifact_registered":
             artifacts[e["path"]] = e["sha256"]  # artefak boleh ditulis ulang, jadi hash TERAKHIR
     if not evidence:
         result.problems.append("tidak ada bukti asli yang tercatat")
+    elif require_closed and close_idx is not None:
+        for path, reg_idx in last_registered.items():
+            rec_idx = last_rechecked.get(path)
+            if rec_idx is None or not (reg_idx < rec_idx < close_idx):
+                result.problems.append(
+                    f"bukti tidak diperiksa ulang sebelum case_closed (evidence_rechecked tidak ada): {path}"
+                )
 
     # 3. Hash ulang berkas di disk
     for path, expected in evidence.items():

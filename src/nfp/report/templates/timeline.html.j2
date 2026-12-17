@@ -66,6 +66,14 @@ tr:target td { background: #e9f2fd; }
 .host { min-width: 200px; }
 .proof { min-width: 300px; }
 .proof code { display: block; max-height: 4.5em; overflow-y: auto; margin-bottom: 6px; }
+.badge { display: inline-block; font-size: 13px; font-weight: 600; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--axis); color: var(--ink); background: var(--page); margin-right: 6px; }
+.badge.good { border-color: var(--good-text); color: var(--good-text); }
+.badge.bad { border-color: var(--bad-text); color: var(--bad-text); }
+.finding-card { border-top: 1px solid var(--grid); padding: 14px 0; }
+.finding-card:first-of-type { border-top: 0; padding-top: 6px; }
+.finding-card h3 { margin: 0 0 6px; font-size: 16px; }
+.finding-card p { margin: 0 0 8px; }
+.finding-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
 @media (max-width: 700px) { .axis span:nth-child(even) { display: none; } }
 </style>
 </head>
@@ -84,8 +92,8 @@ tr:target td { background: #e9f2fd; }
     {% for e in case.evidence %}
     <dt>Bukti{{ " (" ~ e.detail ~ ")" if e.detail else "" }}</dt><dd>{{ e.name }}<br><code>SHA-256 {{ e.sha256 }}</code></dd>
     {% endfor %}
-    <dt>Format</dt><dd>{{ case.manifest.get("format") or "-" }}, {{ case.manifest.get("packet_count") or "-" }} paket</dd>
-    <dt>Rentang rekaman</dt><dd>{{ case.manifest.get("first_packet_utc") or "-" }} sampai {{ case.manifest.get("last_packet_utc") or "-" }}</dd>
+    <dt>Format</dt><dd>{{ case.manifest.get("format") or "-" }}, {{ case.manifest.get("packets") if case.manifest.get("packets") is not none else (case.manifest.get("packet_count") or "-") }} paket{% if case.manifest.get("extractor_engine") %} ({{ case.manifest.get("extractor_engine") }}){% endif %}</dd>
+    <dt>Rentang rekaman</dt><dd>{{ case.manifest.get("first_utc") or case.manifest.get("first_packet_utc") or "-" }} sampai {{ case.manifest.get("last_utc") or case.manifest.get("last_packet_utc") or "-" }}</dd>
     <dt>TLS key log</dt><dd>{{ case.manifest.get("keylog_status") or "-" }}</dd>
   </dl>
 </section>
@@ -174,6 +182,44 @@ sampai {{ m.alert.end|utc }} UTC
     </tbody>
   </table></div>
 </section>
+
+{% if case.agent_findings is not none %}
+{% set verified_5b = case.agent_findings | selectattr("verified") | list %}
+<section id="lapisan-5b">
+  <h2>Sintesis kill-chain terverifikasi (Lapisan 5b)</h2>
+  <div class="finding-meta">
+    {% if case.agent_handoff_error %}
+    <span class="badge bad">Verifikasi Lapisan 5b gagal</span>
+    {% elif case.agent_mode == "local" %}
+    <span class="badge good">Pemilihan sitasi dibantu Ollama lokal (mode=local)</span>
+    {% elif case.agent_mode == "off" %}
+    <span class="badge">Triase berbasis aturan luring (mode=off)</span>
+    {% else %}
+    <span class="badge">Lapisan 5b</span>
+    {% endif %}
+    {% if case.agent_requested_mode and case.agent_mode and case.agent_requested_mode != case.agent_mode %}
+    <span class="sub">Fallback dari mode={{ case.agent_requested_mode }} ke mode={{ case.agent_mode }}{% if case.agent_status and case.agent_status != "ok" %}: {{ case.agent_status }}{% endif %}</span>
+    {% endif %}
+  </div>
+  {% if case.agent_handoff_error %}
+  <p class="sub">Temuan Lapisan 5b ditahan karena verifikasi integritas/sitasi gagal: {{ case.agent_handoff_error }}</p>
+  {% elif not verified_5b %}
+  <p class="sub">Tidak ada klaim Lapisan 5b yang lulus verifikasi sitasi (0 dari {{ case.agent_findings|length }}).</p>
+  {% else %}
+  <p class="sub">Menampilkan {{ verified_5b|length }} klaim terverifikasi dari {{ case.agent_findings|length }} klaim.{% if case.agent_truncated %} Cakupan terbatas; sebagian alert belum ditinjau.{% endif %}</p>
+  {% for f in verified_5b %}
+  <article class="finding-card">
+    <h3>{{ f.tactic }}{% for t in f.attack %} <span class="badge">{{ t }}</span>{% endfor %}</h3>
+    <p>{{ f.claim }}</p>
+    <div class="sub">Sitasi: <code>{{ f.citations|join(", ") }}</code></div>
+    {% if f.filter %}
+    <div class="finding-meta"><code>{{ f.filter }}</code><button type="button" class="copy">Salin filter Wireshark</button></div>
+    {% endif %}
+  </article>
+  {% endfor %}
+  {% endif %}
+</section>
+{% endif %}
 </main>
 <div id="tip" hidden></div>
 

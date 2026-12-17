@@ -6,9 +6,12 @@ alerts.json    daftar objek. Wajib: alert_id, type, severity (critical|high|medi
                src, dst ("ip" atau "ip:port"), start_utc, end_utc, reasons, zeek_uid, frame_number.
                Opsional: score, attack (daftar ID teknik MITRE ATT&CK).
 hosts.json     daftar objek. Wajib: ip. Opsional: mac, hostname, role, user_agents.
-manifest.json  satu objek: file_name, size_bytes, format, packet_count, first_packet_utc,
-               last_packet_utc, keylog_status.
-agent_findings.json  opsional (Lapisan 5b): {"findings": [{tactic, claim, attack, citations, verified}]}.
+manifest.json  satu objek sesuai contract.md Section 1.1 (mendukung alias lama fixture):
+               file/file_name, size_bytes, format, packets/packet_count,
+               first_utc/first_packet_utc, last_utc/last_packet_utc,
+               has_keylog/keylog_source/keylog_status, extractor_engine, evidence_sha256.
+agent_findings.json  opsional (Lapisan 5b): diverifikasi terhadap custody.jsonl dan
+               nfp.agent.handoff.verify_handoff() sebelum klaim ditampilkan sebagai terverifikasi.
 """
 import datetime as dt
 import ipaddress
@@ -16,7 +19,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from nfp.protect.chain import read_chain
+from nfp.protect.chain import read_chain, sha256_file
 from nfp.protect.custody import LOG_NAME
 from nfp.protect.verify import VerifyResult, verify_case
 
@@ -49,15 +52,62 @@ class CaseData:
     custody: list     # entri custody.jsonl yang utuh
     agent_findings: list | None  # None kalau Lapisan 5b tidak dijalankan
     integrity: VerifyResult
+    agent_mode: str | None = None
+    agent_requested_mode: str | None = None
+    agent_status: str | None = None
+    agent_truncated: bool = False
+    agent_trace_sha256: str | None = None
+    agent_handoff_verified: bool = False
+    agent_handoff_error: str | None = None
+
+
+def _normalize_manifest(raw: dict) -> dict:
+    """Selaraskan kunci manifest.json kontrak Section 1.1 dan alias fixture lama."""
+    m = dict(raw)
+    if "file" not in m and "file_name" in m:
+        m["file"] = m["file_name"]
+    if "file_name" not in m and "file" in m:
+        m["file_name"] = m["file"]
+    if "packets" not in m and "packet_count" in m:
+        m["packets"] = m["packet_count"]
+    if "packet_count" not in m and "packets" in m:
+        m["packet_count"] = m["packets"]
+    if "first_utc" not in m and "first_packet_utc" in m:
+        m["first_utc"] = m["first_packet_utc"]
+    if "first_packet_utc" not in m and "first_utc" in m:
+        m["first_packet_utc"] = m["first_utc"]
+    if "last_utc" not in m and "last_packet_utc" in m:
+        m["last_utc"] = m["last_packet_utc"]
+    if "last_packet_utc" not in m and "last_utc" in m:
+        m["last_packet_utc"] = m["last_utc"]
+    if "keylog_status" not in m:
+        src = m.get("keylog_source")
+        if src == "external":
+            m["keylog_status"] = "tersedia (eksternal)"
+        elif src == "pcapng_dsb":
+            m["keylog_status"] = "tersedia (pcapng DSB)"
+        elif m.get("has_keylog") is True:
+            m["keylog_status"] = "tersedia"
+        elif m.get("has_keylog") is False or src == "none":
+            m["keylog_status"] = "tidak ada"
+    return m
 
 
 def load_case(case_dir, evidence_dir=None):
     case_dir = Path(case_dir).resolve()
-    manifest = _read_json(case_dir / "manifest.json", dict)
+    manifest = _normalize_manifest(_read_json(case_dir / "manifest.json", dict))
     alerts = [_alert(a, i) for i, a in enumerate(_read_json(case_dir / "alerts.json", list), 1)]
     alerts.sort(key=lambda a: (a["start"], a["end"], a["alert_id"]))
     log_path = case_dir / LOG_NAME
-    custody = read_chain(log_path.read_bytes())[0] if log_path.is_file() else []
+    if log_path.is_file():
+        custody, chain_problems, _ = read_chain(log_path.read_bytes())
+    else:
+        custody, chain_problems = [], []
+    # Report dibuat sebelum kasus ditutup, jadi case_closed belum ada.
+    integrity = verify_case(case_dir, evidence_dir, require_closed=False)
+    agent_findings, agent_meta = _load_agent_findings(
+        case_dir, custody, integrity, chain_problems=chain_problems
+    )
     return CaseData(
         name=case_dir.name,
         manifest=manifest,
@@ -65,15 +115,21 @@ def load_case(case_dir, evidence_dir=None):
         alerts=alerts,
         evidence=_evidence(custody),
         custody=custody,
-        agent_findings=_agent_findings(case_dir / "agent_findings.json"),
-        # Report dibuat sebelum kasus ditutup, jadi case_closed belum ada.
-        integrity=verify_case(case_dir, evidence_dir, require_closed=False),
+        agent_findings=agent_findings,
+        integrity=integrity,
+        agent_mode=agent_meta["mode"],
+        agent_requested_mode=agent_meta["requested_mode"],
+        agent_status=agent_meta["status"],
+        agent_truncated=agent_meta["truncated"],
+        agent_trace_sha256=agent_meta["trace_sha256"],
+        agent_handoff_verified=agent_meta["handoff_verified"],
+        agent_handoff_error=agent_meta["handoff_error"],
     )
 
 
 def _read_json(path, expected_type):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         raise ReportError(f"{path.name} tidak ditemukan di {path.parent}") from None
     except ValueError as exc:
@@ -148,16 +204,126 @@ def _in_lan(ip):
     return any(addr.version == net.version and addr in net for net in LAN)
 
 
-def _agent_findings(path):
+def _normalize_finding(f: dict, *, require_citations: bool = True) -> dict:
+    citations = _as_list(f.get("citations"))
+    verified = f.get("verified") is True
+    if require_citations and verified and not citations:
+        verified = False
+    return {
+        "tactic": f.get("tactic") or "Temuan",
+        "claim": f["claim"],
+        "attack": _as_list(f.get("attack")),
+        "citations": citations,
+        "verified": verified,
+        "alert_id": f.get("alert_id"),
+        "zeek_uid": f.get("zeek_uid"),
+        "frame_number": f.get("frame_number"),
+        "filter": f.get("filter") or (wireshark_filter([f["frame_number"]]) if type(f.get("frame_number")) is int and f["frame_number"] > 0 else ""),
+        "start_utc": f.get("start_utc"),
+    }
+
+
+def _load_agent_findings(
+    case_dir: Path,
+    custody: list,
+    integrity: VerifyResult,
+    *,
+    chain_problems: list | None = None,
+) -> tuple[list | None, dict]:
+    path = case_dir / "agent_findings.json"
+    meta = {
+        "mode": None,
+        "requested_mode": None,
+        "status": None,
+        "truncated": False,
+        "trace_sha256": None,
+        "handoff_verified": False,
+        "handoff_error": None,
+    }
     if not path.is_file():
-        return None
-    findings = _read_json(path, dict).get("findings")
+        return None, meta
+
+    raw = _read_json(path, dict)
+    findings = raw.get("findings")
     if not isinstance(findings, list) or not all(isinstance(f, dict) and "claim" in f for f in findings):
         raise ReportError("agent_findings.json: 'findings' harus berupa daftar objek yang punya field claim")
-    return [{"tactic": f.get("tactic") or "Temuan", "claim": f["claim"], "attack": _as_list(f.get("attack")),
-             "citations": _as_list(f.get("citations")),
-             "verified": f.get("verified") is True}  # selain true dianggap tidak terverifikasi
-            for f in findings]
+
+    meta["mode"] = raw.get("mode") if isinstance(raw.get("mode"), str) else None
+    meta["requested_mode"] = raw.get("requested_mode") if isinstance(raw.get("requested_mode"), str) else None
+    meta["status"] = raw.get("status") if isinstance(raw.get("status"), str) else None
+    meta["truncated"] = bool(raw.get("truncated", False))
+    meta["trace_sha256"] = raw.get("trace_sha256") if isinstance(raw.get("trace_sha256"), str) else None
+
+    log_path = case_dir / LOG_NAME
+    if log_path.is_file():
+        if chain_problems:
+            err = f"rantai custody.jsonl rusak: {chain_problems[0]}"
+            meta["handoff_error"] = err
+            integrity.warnings.append(f"Lapisan 5b ditolak: {err}")
+            return [], meta
+
+        registered = {e["path"]: e for e in custody if e["action"] == "artifact_registered"}
+        reg_entry = registered.get("agent_findings.json")
+        actual_sha = sha256_file(path)
+
+        # Klaim yang tidak terdaftar di custody.jsonl atau berubah tidak pernah boleh tampil terverifikasi.
+        if reg_entry is None or reg_entry.get("sha256") != actual_sha:
+            err = "agent_findings.json belum terdaftar di custody.jsonl atau hash tidak cocok"
+            meta["handoff_error"] = err
+            integrity.warnings.append(f"Lapisan 5b ditolak: {err}")
+            return [], meta
+
+        has_full_artifacts = (
+            ((case_dir / "zeek" / "conn.log").is_file() and (case_dir / "packets.sqlite").is_file())
+            or (case_dir / "agent_trace.jsonl").is_file()
+            or "trace_sha256" in raw
+            or reg_entry.get("module") == "agent"
+        )
+        if has_full_artifacts:
+            try:
+                from nfp.agent.handoff import verify_handoff
+
+                verified_report = verify_handoff(case_dir)
+            except Exception as exc:
+                err = str(exc) or type(exc).__name__
+                meta["handoff_error"] = err
+                integrity.warnings.append(f"verifikasi handoff Lapisan 5b gagal: {err}")
+                return [], meta
+
+            meta["mode"] = verified_report.get("mode")
+            meta["requested_mode"] = verified_report.get("requested_mode")
+            meta["status"] = verified_report.get("status")
+            meta["truncated"] = bool(verified_report.get("truncated", False))
+            meta["trace_sha256"] = verified_report.get("trace_sha256")
+            meta["handoff_verified"] = True
+            return [_normalize_finding(f) for f in verified_report["findings"]], meta
+
+        # Fixture sintetis minimal (tanpa zeek/packets.sqlite/trace) yang terdaftar dengan hash cocok:
+        # tetap tolak klaim verified tanpa sitasi.
+        return [_normalize_finding(f, require_citations=True) for f in findings], meta
+
+    # Kasus tanpa custody.jsonl: bila artefak ekstraksi ada, validasi ulang sitasi; tetap wajib bersitasi.
+    if (case_dir / "zeek" / "conn.log").is_file() and (case_dir / "packets.sqlite").is_file():
+        try:
+            from nfp.agent.tools import CaseTools
+            from nfp.agent.verifier import OPTIONAL, REQUIRED, verify_candidate
+
+            tools = CaseTools(case_dir)
+            checked = []
+            for f in findings:
+                if f.get("verified") is True:
+                    cand = {k: f[k] for k in REQUIRED | OPTIONAL if k in f}
+                    rechecked = verify_candidate(tools, cand)
+                    if rechecked["verified"]:
+                        checked.append(_normalize_finding(rechecked))
+                else:
+                    checked.append(_normalize_finding(f))
+            return checked, meta
+        except Exception as exc:
+            meta["handoff_error"] = str(exc)
+            return [], meta
+
+    return [_normalize_finding(f, require_citations=True) for f in findings], meta
 
 
 def _evidence(entries):

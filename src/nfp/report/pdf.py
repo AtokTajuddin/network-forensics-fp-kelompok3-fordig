@@ -113,11 +113,13 @@ def _evidence(case):
     rows += [
         ("Format", m.get("format"), SMALL),
         ("Ukuran", f"{m['size_bytes']} byte" if m.get("size_bytes") else None, SMALL),
-        ("Jumlah paket", m.get("packet_count"), SMALL),
-        ("Paket pertama", m.get("first_packet_utc"), SMALL),
-        ("Paket terakhir", m.get("last_packet_utc"), SMALL),
+        ("Jumlah paket", m.get("packets") if m.get("packets") is not None else m.get("packet_count"), SMALL),
+        ("Paket pertama", m.get("first_utc") or m.get("first_packet_utc"), SMALL),
+        ("Paket terakhir", m.get("last_utc") or m.get("last_packet_utc"), SMALL),
         ("TLS key log", m.get("keylog_status"), SMALL),
     ]
+    if m.get("extractor_engine"):
+        rows.append(("Engine ekstraksi", m.get("extractor_engine"), SMALL))
     cells = [[Paragraph(safe(k, MAX_CELL), HEAD), Paragraph(safe(v, MAX_CELL), style)] for k, v, style in rows]
     return [Paragraph("2. Identitas bukti", H2), _table(cells, [38 * mm, WIDTH - 38 * mm], header=False)]
 
@@ -170,12 +172,36 @@ def _agent(case):
     """Bagian terpisah untuk Lapisan 5b. Klaim yang tidak terverifikasi hanya dihitung, tidak ditampilkan."""
     if case.agent_findings is None:
         return []
+    story = [Paragraph("6. Sintesis kill-chain (Lapisan 5b)", H2)]
+    if case.agent_handoff_error:
+        story.append(
+            Paragraph(
+                f"Temuan Lapisan 5b tidak ditampilkan karena verifikasi integritas/sitasi gagal: "
+                f"{safe(case.agent_handoff_error)}",
+                BODY,
+            )
+        )
+        return story
+
     ok = [f for f in case.agent_findings if f["verified"]]
-    story = [
-        Paragraph("6. Sintesis kill-chain (Lapisan 5b)", H2),
-        Paragraph("Disusun model bahasa dari temuan di atas. Hanya klaim yang sitasinya cocok dengan log dan nomor paket "
-                  f"yang ditampilkan: {len(ok)} dari {len(case.agent_findings)} klaim.", BODY),
-    ]
+    if case.agent_mode == "local":
+        method_label = "Pemilihan sitasi dibantu Ollama lokal (mode=local)."
+    elif case.agent_mode == "off":
+        method_label = "Triase berbasis aturan luring (mode=off)."
+    else:
+        method_label = "Sintesis kill-chain Lapisan 5b."
+
+    summary_text = (
+        f"{method_label} Hanya klaim yang sitasinya cocok dengan log dan nomor paket "
+        f"yang ditampilkan: {len(ok)} dari {len(case.agent_findings)} klaim."
+    )
+    if case.agent_requested_mode and case.agent_mode and case.agent_requested_mode != case.agent_mode:
+        reason = f" ({case.agent_status})" if case.agent_status and case.agent_status != "ok" else ""
+        summary_text += f" Fallback otomatis dari mode={case.agent_requested_mode} ke mode={case.agent_mode}{reason}."
+    if case.agent_truncated:
+        summary_text += " Cakupan terbatas; sebagian alert belum ditinjau."
+
+    story.append(Paragraph(safe(summary_text), BODY))
     for f in ok:
         attack = f" ({', '.join(map(str, f['attack']))})" if f["attack"] else ""
         story += [Paragraph(safe(f"{f['tactic']}{attack}", MAX_CELL), H3), Paragraph(safe(f["claim"]), SMALL),

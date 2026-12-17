@@ -182,6 +182,75 @@ class ReportTest(unittest.TestCase):
         self.assertTrue((self.root / "luar" / "timeline.html").is_file())
         self.assertEqual(verify_case(self.case).status, "LULUS")
 
+    def test_unregistered_forged_agent_claims_are_blocked(self):
+        """Uji penerimaan review-m2-m5-arya.md #1: klaim tidak terdaftar/diubah tidak boleh tampil terverifikasi."""
+        (self.case / "agent_findings.json").unlink()
+        self.log.close()
+        # Drop agent_findings.json palsu pada kasus yang sudah ditutup
+        forged = {
+            "mode": "local",
+            "findings": [
+                {"tactic": "Exfiltration", "claim": "KLAIM-PALSU-TERSELIP", "verified": True, "citations": []}
+            ],
+        }
+        (self.case / "agent_findings.json").write_text(json.dumps(forged), encoding="utf-8")
+        case = load_case(self.case)
+        self.assertEqual(case.agent_findings, [])
+        self.assertIsNotNone(case.agent_handoff_error)
+        self.assertFalse(case.agent_handoff_verified)
+        self.assertNotIn("KLAIM-PALSU-TERSELIP", self.pdf())
+        self.assertNotIn("KLAIM-PALSU-TERSELIP", self.html())
+
+    def test_pdf_and_html_dynamic_agent_mode_and_fallback_attribution(self):
+        """Uji penerimaan review-m2-m5-arya.md #3: atribusi mode aktual & fallback di PDF/HTML."""
+        from scripts.demo_agent import make_case
+        from nfp.agent import run_triage
+
+        cdir = make_case(self.root / "case_mode")
+        log = CustodyLog(cdir)
+        log.register_evidence(self.pcap, detail="pcap")
+        log.register_artifact(cdir, module="fixture")
+        # Fallback: requested_mode=api -> mode=off
+        run_triage(cdir, cdir, ai_mode="api", custody=log)
+
+        loaded = load_case(cdir)
+        self.assertTrue(loaded.agent_handoff_verified)
+        self.assertEqual(loaded.agent_mode, "off")
+        self.assertEqual(loaded.agent_requested_mode, "api")
+
+        out_mode = self.root / "out_mode"
+        out_mode.mkdir()
+        with mock.patch("reportlab.rl_config.pageCompression", 0):
+            pdf_raw = write_pdf(loaded, out_mode).read_bytes().decode("latin-1")
+        pdf_text = pdf_raw.replace("\\(", "(").replace("\\)", ")")
+        self.assertIn("Triase berbasis aturan luring (mode=off)", pdf_text)
+        self.assertIn("Fallback otomatis dari mode=api ke mode=off", pdf_text)
+        self.assertNotIn("Disusun model bahasa", pdf_text)
+
+        html_text = write_timeline(loaded, out_mode).read_text(encoding="utf-8")
+        self.assertIn("Sintesis kill-chain terverifikasi (Lapisan 5b)", html_text)
+        self.assertIn("Triase berbasis aturan luring (mode=off)", html_text)
+        self.assertIn("default-src 'none'", html_text)
+        self.assertNotIn(" src=", html_text)
+
+    def test_broken_custody_chain_rejects_minimal_fixture_agent_findings(self):
+        """Regression Major #9: custody.jsonl yang rantainya rusak wajib menolak agent_findings pada fixture minimal."""
+        log_path = self.case / "custody.jsonl"
+        lines = log_path.read_bytes().splitlines()
+        # Rusak baris pertama (evidence_registered) sementara baris agent_findings.json di bawah tetap ada
+        entry0 = json.loads(lines[0])
+        entry0["detail"] = "dipalsukan"
+        lines[0] = json.dumps(entry0, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        log_path.write_bytes(b"\n".join(lines) + b"\n")
+
+        loaded = load_case(self.case)
+        self.assertEqual(loaded.agent_findings, [])
+        self.assertFalse(loaded.agent_handoff_verified)
+        self.assertIsNotNone(loaded.agent_handoff_error)
+        self.assertIn("custody.jsonl rusak", loaded.agent_handoff_error)
+        self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.pdf())
+        self.assertNotIn("DESKTOP-CONTOH menghubungi 198.51.100.23", self.html())
+
 
 if __name__ == "__main__":
     unittest.main()
