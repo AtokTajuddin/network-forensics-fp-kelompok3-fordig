@@ -41,6 +41,23 @@
     report: "5. Report (HTML & PDF Luring)",
   };
 
+  const CHECK_LABELS = {
+    endpoint_mismatch: "IP/Port Alert vs Koneksi Berbeda",
+    time_out_of_window: "Waktu Paket Di Luar Rentang Alert",
+    packet_not_in_conn: "Aliran Paket Tidak Cocok dengan Koneksi Zeek",
+    uid_not_in_alert: "UID Tidak Terdaftar pada Alert",
+    frame_not_in_alert: "Nomor Frame Tidak Terdaftar pada Alert",
+    packet_missing: "Paket Tidak Ditemukan di SQLite",
+    ip_mismatch: "IP Tidak Cocok dengan Koneksi",
+    domain_mismatch: "Domain Tidak Ditemukan pada UID",
+    sha256_mismatch: "Hash SHA-256 Tidak Cocok pada UID",
+    format_invalid: "Format Sitasi Tidak Valid",
+  };
+
+  const ZOOM_STEPS = [55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120];
+  let canvasResizeObserver = null;
+  let edgeRafId = 0;
+
   function $(id) {
     return document.getElementById(id);
   }
@@ -128,6 +145,15 @@
     return firstColon === lastColon ? val.slice(0, firstColon) : val;
   }
 
+  function formatWib(utcStr) {
+    if (!utcStr) return "";
+    const ms = Date.parse(utcStr);
+    if (!Number.isFinite(ms)) return "";
+    const d = new Date(ms + 7 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} WIB`;
+  }
+
   function statusTagClass(status) {
     const s = String(status || "").toUpperCase();
     if (["LULUS", "PASS", "DONE", "SELESAI", "TERVERIFIKASI", "PDF & HTML", "STIX / TSR"].includes(s)) {
@@ -194,7 +220,7 @@
     });
 
     if (viewName === "pipeline") {
-      requestAnimationFrame(drawCanvasWires);
+      scheduleEdgeRecompute();
     } else if (viewName === "timeline") {
       renderTimelineView();
     } else if (viewName === "ask") {
@@ -206,7 +232,7 @@
   }
 
   /* ----------------------------------------------------------------------
-   * SVG Cubic Bezier Wires for the Interactive Pipeline Canvas (Ref 2, 3, 4)
+   * Dynamic 0.0px Port-Anchored SVG Edges + Auto-Fit + ResizeObserver
    * ---------------------------------------------------------------------- */
   function svgEl(tag, attrs) {
     const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -216,51 +242,116 @@
     return node;
   }
 
-  function cubicH(x1, y1, x2, y2) {
-    const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
-    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  function getPortCenter(nodeId, portName, worldRect, scale) {
+    const port = document.querySelector(`#node-${nodeId} [data-port="${portName}"]`);
+    if (!port) return null;
+    const r = port.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return null;
+    return {
+      x: (r.left + r.width / 2 - worldRect.left) / scale,
+      y: (r.top + r.height / 2 - worldRect.top) / scale,
+    };
   }
 
-  function drawCanvasWires() {
+  function scheduleEdgeRecompute() {
+    if (edgeRafId) cancelAnimationFrame(edgeRafId);
+    edgeRafId = requestAnimationFrame(() => {
+      edgeRafId = 0;
+      recomputeCanvasEdges();
+    });
+  }
+
+  function recomputeCanvasEdges() {
     const svg = $("canvas-wires");
-    if (!svg) return;
-    clearEl(svg);
-
-    const wires = [
-      // Main left-to-right deterministic pipeline (1220x484 canvas)
-      { d: cubicH(194, 178, 234, 178), cls: "wire-path" },
-      { d: cubicH(416, 178, 456, 178), cls: "wire-path" },
-      { d: cubicH(638, 178, 678, 178), cls: "wire-path" },
-      // Explicit Citation Verifier branching across 140px open corridor (Ref 4)
-      { d: cubicH(874, 162, 1014, 85), cls: "wire-path-pass" },
-      { d: cubicH(874, 194, 1014, 261), cls: "wire-path-reject" },
-      // Cross-cutting Protect hash audit feeds
-      { d: "M 107 248 L 107 356", cls: "wire-path-audit" },
-      { d: "M 325 248 L 325 356", cls: "wire-path-audit" },
-      { d: "M 547 248 L 547 356", cls: "wire-path-audit" },
-      { d: "M 776 250 L 776 314 L 590 314 L 590 356", cls: "wire-path-audit" },
-      // Protect -> Azure Vault horizontal sync corridor (zero crossed wires)
-      { d: "M 638 408 L 678 408", cls: "wire-path-audit" },
-    ];
-
-    for (const w of wires) {
-      svg.appendChild(svgEl("path", { d: w.d, class: w.cls }));
+    const world = $("canvas-world");
+    if (!svg || !world || world.hidden) return;
+    if (window.matchMedia && window.matchMedia("(max-width: 767px)").matches) {
+      clearEl(svg);
+      return;
     }
 
-    // Centered branch badges inside 140px open corridor (874..1014) with >=18px clearance
-    const passPill = svgEl("g", {});
-    passPill.appendChild(svgEl("rect", { x: 900, y: 82, width: 88, height: 20, rx: 10, class: "wire-pill-bg-pass" }));
-    const passText = svgEl("text", { x: 944, y: 95.5, class: "wire-pill-text" });
-    passText.textContent = "Terverifikasi";
-    passPill.appendChild(passText);
-    svg.appendChild(passPill);
+    const worldRect = world.getBoundingClientRect();
+    if (worldRect.width <= 0 || world.offsetWidth <= 0) return;
+    const scale = worldRect.width / world.offsetWidth || state.zoom || 1;
+    clearEl(svg);
 
-    const rejPill = svgEl("g", {});
-    rejPill.appendChild(svgEl("rect", { x: 910, y: 236, width: 68, height: 20, rx: 10, class: "wire-pill-bg-reject" }));
-    const rejText = svgEl("text", { x: 944, y: 249.5, class: "wire-pill-text" });
-    rejText.textContent = "Ditolak";
-    rejPill.appendChild(rejText);
-    svg.appendChild(rejPill);
+    const edges = [
+      { from: ["collect", "right"], to: ["extract", "left"], cls: "wire-path", mode: "bezier" },
+      { from: ["extract", "right"], to: ["detect", "left"], cls: "wire-path", mode: "bezier" },
+      { from: ["detect", "right"], to: ["agent", "left"], cls: "wire-path", mode: "bezier" },
+      {
+        from: ["agent", "out-ok"],
+        to: ["report", "left"],
+        cls: "wire-path-pass",
+        mode: "bezier",
+        pill: { text: "Terverifikasi", width: 88, bgCls: "wire-pill-bg-pass", dy: -4 },
+      },
+      {
+        from: ["agent", "out-reject"],
+        to: ["quarantine", "left"],
+        cls: "wire-path-reject",
+        mode: "bezier",
+        pill: { text: "Ditolak", width: 66, bgCls: "wire-pill-bg-reject", dy: 4 },
+      },
+      { from: ["collect", "bottom"], to: ["protect", "top-collect"], cls: "wire-path-audit", mode: "ortho" },
+      { from: ["extract", "bottom"], to: ["protect", "top-extract"], cls: "wire-path-audit", mode: "ortho" },
+      { from: ["detect", "bottom"], to: ["protect", "top-detect"], cls: "wire-path-audit", mode: "ortho" },
+      { from: ["agent", "bottom"], to: ["protect", "top-agent"], cls: "wire-path-audit", mode: "ortho" },
+      { from: ["protect", "right"], to: ["azure", "left"], cls: "wire-path-audit", mode: "bezier" },
+    ];
+
+    const pillsToDraw = [];
+
+    for (const edge of edges) {
+      const p1 = getPortCenter(edge.from[0], edge.from[1], worldRect, scale);
+      const p2 = getPortCenter(edge.to[0], edge.to[1], worldRect, scale);
+      if (!p1 || !p2) continue;
+
+      let d = "";
+      if (edge.mode === "ortho") {
+        const midY = (p1.y + p2.y) / 2;
+        if (Math.abs(p1.x - p2.x) < 1.5) {
+          d = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} L ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+        } else {
+          d = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} L ${p1.x.toFixed(2)} ${midY.toFixed(2)} L ${p2.x.toFixed(2)} ${midY.toFixed(2)} L ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+        }
+      } else {
+        const dx = Math.max(24, Math.abs(p2.x - p1.x) * 0.45);
+        const c1x = p1.x + dx;
+        const c2x = p2.x - dx;
+        d = `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} C ${c1x.toFixed(2)} ${p1.y.toFixed(2)}, ${c2x.toFixed(2)} ${p2.y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+        if (edge.pill) {
+          // Exact cubic bezier midpoint B(0.5)
+          const mx = 0.125 * p1.x + 0.375 * c1x + 0.375 * c2x + 0.125 * p2.x;
+          const my = 0.5 * (p1.y + p2.y) + (edge.pill.dy || 0);
+          pillsToDraw.push({ mx, my, ...edge.pill });
+        }
+      }
+      svg.appendChild(svgEl("path", { d, class: edge.cls }));
+    }
+
+    for (const pill of pillsToDraw) {
+      const g = svgEl("g", {});
+      const h = 20;
+      g.appendChild(
+        svgEl("rect", {
+          x: (pill.mx - pill.width / 2).toFixed(2),
+          y: (pill.my - h / 2).toFixed(2),
+          width: pill.width,
+          height: h,
+          rx: 10,
+          class: pill.bgCls,
+        })
+      );
+      const txt = svgEl("text", {
+        x: pill.mx.toFixed(2),
+        y: (pill.my + 3.5).toFixed(2),
+        class: "wire-pill-text",
+      });
+      txt.textContent = pill.text;
+      g.appendChild(txt);
+      svg.appendChild(g);
+    }
   }
 
   function applyZoom() {
@@ -270,6 +361,37 @@
     const pct = Math.round(state.zoom * 100);
     world.setAttribute("data-zoom", String(pct));
     readout.textContent = pct + "%";
+    scheduleEdgeRecompute();
+  }
+
+  function fitCanvas() {
+    const vp = $("canvas-viewport");
+    const world = $("canvas-world");
+    if (!vp || !world) return;
+    if (window.matchMedia && window.matchMedia("(max-width: 767px)").matches) {
+      state.zoom = 1;
+      applyZoom();
+      return;
+    }
+    const availW = Math.max(320, vp.clientWidth - 36);
+    const ratioPct = Math.floor((availW / 1280) * 100);
+    let best = ZOOM_STEPS[0];
+    for (const step of ZOOM_STEPS) {
+      if (step <= 100 && step <= ratioPct) best = step;
+    }
+    state.zoom = best / 100;
+    applyZoom();
+  }
+
+  function setupCanvasObservers() {
+    if (typeof ResizeObserver === "undefined") return;
+    if (canvasResizeObserver) canvasResizeObserver.disconnect();
+    canvasResizeObserver = new ResizeObserver(() => scheduleEdgeRecompute());
+    const world = $("canvas-world");
+    const vp = $("canvas-viewport");
+    if (world) canvasResizeObserver.observe(world);
+    if (vp) canvasResizeObserver.observe(vp);
+    document.querySelectorAll(".flow-node").forEach((n) => canvasResizeObserver.observe(n));
   }
 
   /* ----------------------------------------------------------------------
@@ -281,25 +403,53 @@
       state.status = data;
       const ollamaPill = $("pill-ollama");
       const azurePill = $("pill-azure");
+      const fabChip = $("ai-fab-mode");
 
       if (data.ollama && data.ollama.online) {
         const modelName = data.ollama.active_default || (data.ollama.models[0] || "aktif");
         ollamaPill.textContent = "Ollama: " + modelName;
         ollamaPill.classList.add("is-online");
+        if (fabChip) {
+          fabChip.textContent = modelName;
+          fabChip.classList.add("is-online");
+        }
       } else {
         ollamaPill.textContent = "AI: Aturan Luring";
         ollamaPill.classList.remove("is-online");
+        if (fabChip) {
+          fabChip.textContent = "Aturan Luring";
+          fabChip.classList.remove("is-online");
+        }
       }
 
-      if (data.azure && data.azure.connected) {
-        azurePill.textContent = "Azure: Terhubung";
+      const az = data.azure || {};
+      const acct = az.storage_account || "stnfpkel3ev1212";
+      if (az.connected) {
+        azurePill.textContent = `Azure: ${acct}`;
         azurePill.classList.add("is-online");
+        azurePill.title = az.username ? `Terhubung sebagai ${az.username}` : `Terhubung ke ${acct}`;
       } else {
-        azurePill.textContent = "Azure: Luring";
+        azurePill.textContent = "Azure: Hubungkan";
         azurePill.classList.remove("is-online");
+        azurePill.title = "Klik untuk menghubungkan Azure Entra ID";
       }
-      if (data.azure && data.azure.storage_account) {
-        $("azure-account-name").textContent = data.azure.storage_account;
+
+      $("azure-account-name").textContent = acct;
+      if (az.subscription_id && $("azure-sub-id")) {
+        $("azure-sub-id").textContent = az.subscription_id;
+      }
+      const logoutBtn = $("btn-azure-logout");
+      if (logoutBtn) logoutBtn.hidden = !(az.connected || az.has_cached_login);
+      const authBanner = $("azure-auth-banner");
+      if (authBanner) {
+        if (az.connected) {
+          const who = az.username ? ` (${az.username})` : "";
+          const src = az.auth_source ? ` via ${az.auth_source}` : "";
+          authBanner.textContent = `Terhubung ke ${acct}${who}${src}.`;
+          authBanner.hidden = false;
+        } else {
+          authBanner.hidden = true;
+        }
       }
       renderAskContext();
     } catch (err) {
@@ -363,9 +513,10 @@
       renderCanvasNodes(detail);
       renderScrubber(detail);
       renderInspector();
+      updateGuidedSteps(detail);
+      renderAskContext();
       if (state.view === "timeline") renderTimelineView();
-      if (state.view === "ask") renderAskContext();
-      drawCanvasWires();
+      scheduleEdgeRecompute();
     } catch (err) {
       clearEl(body);
       body.appendChild(el("p", { class: "job-error-msg" }, "Gagal memuat kasus: " + err.message));
@@ -393,6 +544,30 @@
       ])
     );
     renderScrubber(null);
+    updateGuidedSteps(null);
+  }
+
+  function updateGuidedSteps(detail) {
+    const s1 = $("gstep-1");
+    const s2 = $("gstep-2");
+    const s3 = $("gstep-3");
+    const s4 = $("gstep-4");
+    if (!s1 || !s2 || !s3 || !s4) return;
+
+    const hasCase = Boolean(detail);
+    const integrityOk = Boolean(detail && detail.integrity && detail.integrity.status === "LULUS");
+    const hasExtract = Boolean(detail && (detail.alerts.length > 0 || detail.extract.packet_count > 0));
+    const hasPdf = Boolean(detail && detail.report && detail.report.has_pdf);
+
+    s1.classList.toggle("is-done", hasCase);
+    s2.classList.toggle("is-done", integrityOk);
+    s3.classList.toggle("is-done", hasExtract);
+    s4.classList.toggle("is-done", hasPdf);
+
+    $("gstep-1-sub").textContent = hasCase ? `Aktif: ${detail.case_id}` : "Unggah PCAP atau pilih kasus";
+    $("gstep-2-sub").textContent = integrityOk ? `Rantai LULUS (${detail.integrity.entries} entri)` : "Cek rantai SHA-256 RFC 3227";
+    $("gstep-3-sub").textContent = hasExtract ? `${detail.alerts.length} alert, ${detail.extract.hosts.length} host` : "Klik kartu modul untuk bukti paket";
+    $("gstep-4-sub").textContent = hasPdf ? "PDF siap, buka Tanya AI" : "Buat laporan PDF atau tanya AI";
   }
 
   function renderSummaryStrip(detail) {
@@ -751,6 +926,102 @@
     }
   }
 
+  function renderMismatchKv(title, obj) {
+    const col = el("div", { class: "mismatch-col" }, [el("span", { class: "mismatch-col-title" }, title)]);
+    const entries = obj && typeof obj === "object" ? Object.entries(obj) : [];
+    if (!entries.length) {
+      col.appendChild(el("span", { class: "mismatch-row" }, "Tidak ada detail tambahan."));
+      return col;
+    }
+    for (const [k, v] of entries) {
+      const valText = Array.isArray(v) ? v.join(", ") : String(v);
+      col.appendChild(el("div", { class: "mismatch-row mono" }, `${k}: ${valText}`));
+    }
+    return col;
+  }
+
+  function renderRejectedFindingCard(f) {
+    const parts = [];
+    if (f.alert_id) parts.push(String(f.alert_id));
+    if (f.zeek_uid) parts.push(String(f.zeek_uid));
+    if (typeof f.frame_number === "number" && f.frame_number >= 1) parts.push("frame " + f.frame_number);
+    const titleText = parts.length ? "DITOLAK: " + parts.join(" | ") : "DITOLAK: Kandidat Tidak Konsisten";
+
+    const card = el("div", { class: "inspector-card claim-card quarantine-card" });
+    card.appendChild(
+      el("div", { class: "node-head" }, [
+        el("h4", null, titleText),
+        el("span", { class: "status-tag tag-fail" }, "TIDAK TERVERIFIKASI"),
+      ])
+    );
+    card.appendChild(el("p", { class: "muted-note" }, f.reason || "Alert, koneksi Zeek, dan paket tidak konsisten."));
+
+    const mm = f.mismatch && typeof f.mismatch === "object" ? f.mismatch : null;
+    if (mm) {
+      if (Array.isArray(mm.checks_failed) && mm.checks_failed.length) {
+        const checksBox = el("div", { class: "mismatch-checks" });
+        for (const code of mm.checks_failed) {
+          checksBox.appendChild(el("span", { class: "check-pill" }, CHECK_LABELS[code] || code));
+        }
+        card.appendChild(checksBox);
+      }
+      const leftData = { ...(mm.candidate || {}), ...(mm.expected || {}) };
+      const rightData = mm.observed || {};
+      if (Object.keys(leftData).length || Object.keys(rightData).length) {
+        card.appendChild(
+          el("div", { class: "mismatch-grid" }, [
+            renderMismatchKv("Yang Diklaim / Acuan Alert", leftData),
+            renderMismatchKv("Fakta Aktual di Log & Paket", rightData),
+          ])
+        );
+      }
+    }
+    return card;
+  }
+
+  function renderVerifiedFindingCard(f) {
+    const card = el("div", { class: "inspector-card claim-card" });
+    const attackList = Array.isArray(f.attack) ? f.attack : [];
+    card.appendChild(
+      el("div", { class: "node-head" }, [
+        el("h4", null, `${f.alert_id || "Temuan"}: ${f.tactic || "Sintesis"}`),
+        el("span", { class: "status-tag tag-pass" }, "TERVERIFIKASI"),
+      ])
+    );
+
+    if (f.start_utc || attackList.length) {
+      const metaRow = el("div", { class: "action-row" });
+      if (f.start_utc) {
+        const wib = formatWib(f.start_utc);
+        metaRow.appendChild(el("span", { class: "muted-note mono" }, wib ? `${f.start_utc} (${wib})` : f.start_utc));
+      }
+      for (const tech of attackList) {
+        metaRow.appendChild(el("span", { class: "status-tag tag-info mono" }, tech));
+      }
+      card.appendChild(metaRow);
+    }
+
+    card.appendChild(el("p", { class: "muted-note" }, f.claim || ""));
+
+    if (f.relation && typeof f.relation === "object") {
+      const prevId = f.previous_alert_id ? `setelah ${f.previous_alert_id} ` : "";
+      const secs = typeof f.relation.elapsed_seconds === "number" ? `(${f.relation.elapsed_seconds.toFixed(2)} detik)` : "";
+      card.appendChild(el("div", { class: "relation-note" }, `Korelasi urutan: ${prevId}${secs}`.trim()));
+    }
+
+    if (Array.isArray(f.citations) && f.citations.length) {
+      const cites = el("div", { class: "citation-list" });
+      for (const c of f.citations) cites.appendChild(el("span", { class: "citation-chip" }, c));
+      card.appendChild(cites);
+    }
+    if (f.filter) {
+      const btn = el("button", { type: "button", class: "btn-small" }, "Salin Filter Wireshark");
+      btn.addEventListener("click", () => copyText(f.filter, btn));
+      card.appendChild(el("div", { class: "filter-box" }, [el("code", null, f.filter), btn]));
+    }
+    return card;
+  }
+
   function renderInspectorAgent(body, detail, quarantineOnly) {
     const ag = detail.agent || {};
     const triageBtn = el("button", { type: "button", class: "btn-primary" }, "Jalankan Triase Ulang");
@@ -835,37 +1106,15 @@
     }
 
     for (const f of filtered) {
-      const verified = f.verified === true;
-      const card = el("div", { class: "inspector-card claim-card" + (verified ? "" : " quarantine-card") });
-      card.appendChild(
-        el("div", { class: "node-head" }, [
-          el("h4", null, verified ? `${f.alert_id || "Temuan"}: ${f.tactic || "Sintesis"}` : "Klaim Ditolak Verifier"),
-          el("span", { class: "status-tag " + (verified ? "tag-pass" : "tag-fail") }, verified ? "TERVERIFIKASI" : "DITOLAK"),
-        ])
-      );
-      card.appendChild(el("p", { class: "muted-note" }, f.claim || "TIDAK TERVERIFIKASI"));
-      if (!verified && f.reason) {
-        card.appendChild(el("p", { class: "muted-note" }, "Alasan penolakan: " + f.reason));
-      }
-      if (verified && Array.isArray(f.citations) && f.citations.length) {
-        const cites = el("div", { class: "citation-list" });
-        for (const c of f.citations) cites.appendChild(el("span", { class: "citation-chip" }, c));
-        card.appendChild(cites);
-      }
-      if (verified && f.filter) {
-        const btn = el("button", { type: "button", class: "btn-small" }, "Salin Filter");
-        btn.addEventListener("click", () => copyText(f.filter, btn));
-        card.appendChild(el("div", { class: "filter-box" }, [el("code", null, f.filter), btn]));
-      }
-      body.appendChild(card);
+      body.appendChild(f.verified === true ? renderVerifiedFindingCard(f) : renderRejectedFindingCard(f));
     }
 
     if (!quarantineOnly && ag.trace && ag.trace.length) {
-      const traceCard = el("div", { class: "inspector-card" }, [
-        el("h4", null, `Jejak Audit Tool (${ag.trace.length} baris)`),
+      const details = el("details", { class: "trace-details" }, [
+        el("summary", null, `Lihat Jejak Audit Tool (${ag.trace.length} baris)`),
         el("pre", { class: "code-block" }, ag.trace.map((r) => JSON.stringify(r)).join("\n")),
       ]);
-      body.appendChild(traceCard);
+      body.appendChild(el("div", { class: "inspector-card" }, [details]));
     }
   }
 
@@ -1138,134 +1387,199 @@
   }
 
   /* ----------------------------------------------------------------------
-   * VIEW 3: Live Forensic Q&A (`nfp ask`)
+   * VIEW 3 + FLOATING POP-UP: Live Forensic Q&A (`nfp ask`)
    * ---------------------------------------------------------------------- */
+  function openAiPopup() {
+    const popup = $("ai-popup");
+    const fab = $("btn-ai-fab");
+    if (!popup) return;
+    popup.hidden = false;
+    if (fab) fab.setAttribute("aria-expanded", "true");
+    renderAskContext();
+    renderAskResults();
+    const input = $("popup-ask-input");
+    if (input) input.focus();
+  }
+
+  function closeAiPopup() {
+    const popup = $("ai-popup");
+    const fab = $("btn-ai-fab");
+    if (!popup) return;
+    popup.hidden = true;
+    if (fab) fab.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleAiPopup() {
+    const popup = $("ai-popup");
+    if (!popup) return;
+    if (popup.hidden) openAiPopup();
+    else closeAiPopup();
+  }
+
   function renderAskContext() {
     const banner = $("ask-runtime-note");
     const indicator = $("ask-case-indicator");
     const headCheck = $("ask-use-head");
+    const popupCtx = $("popup-case-context");
+    const popupHead = $("popup-ask-head");
 
-    if (state.status && state.status.ollama && state.status.ollama.online) {
-      banner.textContent = `Ollama lokal aktif (${state.status.ollama.active_default || state.status.ollama.models.join(", ")}). Setiap jawaban melewati Citation Verifier dan sesi ditulis di luar kasus.`;
-    } else {
-      banner.textContent = "Ollama lokal tidak aktif. Pertanyaan otomatis dijalankan pada mode deterministik Aturan Luring (off) tanpa kehilangan sitasi.";
+    const ollamaOnline = Boolean(state.status && state.status.ollama && state.status.ollama.online);
+    const modelName = ollamaOnline
+      ? (state.status.ollama.active_default || state.status.ollama.models.join(", "))
+      : "Aturan Luring";
+
+    if (banner) {
+      banner.textContent = ollamaOnline
+        ? `Ollama lokal aktif (${modelName}). Setiap jawaban melewati Citation Verifier dan sesi ditulis di luar kasus.`
+        : "Ollama lokal tidak aktif. Pertanyaan otomatis dijalankan pada mode deterministik Aturan Luring (off) tanpa kehilangan sitasi.";
     }
 
     if (state.caseDetail) {
-      const closed = state.caseDetail.integrity && state.caseDetail.integrity.closed;
-      indicator.textContent = `Kasus aktif: ${state.caseDetail.case_id}`;
-      headCheck.disabled = !closed;
-      if (!closed) headCheck.checked = false;
+      const closed = Boolean(state.caseDetail.integrity && state.caseDetail.integrity.closed);
+      if (indicator) indicator.textContent = `Kasus aktif: ${state.caseDetail.case_id}`;
+      if (popupCtx) popupCtx.textContent = `Kasus: ${state.caseDetail.case_id} | ${modelName}`;
+      if (headCheck) {
+        headCheck.disabled = !closed;
+        if (!closed) headCheck.checked = false;
+      }
+      if (popupHead) {
+        popupHead.disabled = !closed;
+        if (!closed) popupHead.checked = false;
+      }
     } else {
-      indicator.textContent = "Kasus aktif: belum dipilih";
-      headCheck.disabled = true;
-      headCheck.checked = false;
+      if (indicator) indicator.textContent = "Kasus aktif: belum dipilih";
+      if (popupCtx) popupCtx.textContent = "Belum ada kasus aktif";
+      if (headCheck) {
+        headCheck.disabled = true;
+        headCheck.checked = false;
+      }
+      if (popupHead) {
+        popupHead.disabled = true;
+        popupHead.checked = false;
+      }
     }
   }
 
-  async function handleAskSubmit(ev) {
-    ev.preventDefault();
+  async function runForensicQuestion(query, aiMode, useHead, triggerBtn, idleLabel) {
     if (!state.activeCaseId) {
       showToast("Pilih kasus forensik terlebih dahulu.");
       return;
     }
-    const query = $("ask-input").value.trim();
-    if (!query) return;
-    const aiMode = $("ask-ai-mode").value;
-    const useHead = $("ask-use-head").checked;
+    const trimmed = String(query || "").trim();
+    if (!trimmed) return;
     const head = useHead && state.caseDetail && state.caseDetail.integrity && state.caseDetail.integrity.closed
       ? state.caseDetail.integrity.head
       : null;
 
-    const btn = $("btn-ask-submit");
-    btn.disabled = true;
-    btn.textContent = "Memverifikasi bukti...";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Memverifikasi...";
+    }
 
     try {
       const res = await apiJson(`/api/cases/${encodeURIComponent(state.activeCaseId)}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, ai_mode: aiMode, head }),
+        body: JSON.stringify({ query: trimmed, ai_mode: aiMode, head }),
       });
       state.askHistory.unshift(res);
       renderAskResults();
-      showToast(`Jawaban selesai (mode ${res.mode}): ${(res.findings || []).filter((f) => f.verified).length} klaim terverifikasi.`);
+      const verifiedN = (res.findings || []).filter((f) => f.verified === true).length;
+      showToast(`Jawaban selesai (mode ${res.mode}): ${verifiedN} klaim terverifikasi.`);
     } catch (err) {
       showToast("Gagal menjalankan pertanyaan: " + err.message);
     } finally {
-      btn.disabled = false;
-      btn.textContent = "Analisis dengan Citation Verifier";
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = idleLabel;
+      }
     }
   }
 
-  function renderAskResults() {
-    const container = $("ask-results");
-    clearEl(container);
-    if (!state.askHistory.length) return;
+  async function handleAskSubmit(ev) {
+    ev.preventDefault();
+    await runForensicQuestion(
+      $("ask-input").value,
+      $("ask-ai-mode").value,
+      $("ask-use-head").checked,
+      $("btn-ask-submit"),
+      "Analisis dengan Citation Verifier"
+    );
+  }
 
-    for (const item of state.askHistory) {
-      const verified = (item.findings || []).filter((f) => f.verified === true);
-      const rejected = (item.findings || []).filter((f) => f.verified !== true);
-      const inf = (item.inference && item.inference[0]) || null;
+  async function handlePopupAskSubmit(ev) {
+    ev.preventDefault();
+    const input = $("popup-ask-input");
+    const q = input.value.trim();
+    if (!q) return;
+    await runForensicQuestion(
+      q,
+      $("popup-ask-mode").value,
+      $("popup-ask-head").checked,
+      $("btn-popup-ask-submit"),
+      "Kirim"
+    );
+    input.value = "";
+  }
 
-      const card = el("article", { class: "card-block ask-answer-card" });
+  function buildAskAnswerCard(item) {
+    const verified = (item.findings || []).filter((f) => f.verified === true);
+    const rejected = (item.findings || []).filter((f) => f.verified !== true);
+    const inf = (item.inference && item.inference[0]) || null;
+
+    const card = el("article", { class: "card-block ask-answer-card" });
+    card.appendChild(
+      el("div", { class: "card-head-row" }, [
+        el("h3", { class: "block-title" }, item.query),
+        el("span", { class: "status-tag " + (item.mode === "local" ? "tag-info" : "tag-warn") }, `Mode: ${item.mode}`),
+      ])
+    );
+
+    const telemetry = el("div", { class: "telemetry-strip" }, [
+      el("span", null, `Kasus: ${item.case_id}`),
+      el("span", null, `Tool: ${item.tool_calls}`),
+      el("span", null, `Terverifikasi: ${verified.length}`),
+      el("span", null, `Ditolak: ${rejected.length}`),
+      inf ? el("span", { class: "mono" }, `${inf.model} (${inf.eval_count || 0} tok, ${((inf.total_duration || 0) / 1e9).toFixed(2)} dtk)`) : null,
+      item.trace_sha256 ? el("span", { class: "mono" }, "trace: " + shortHash(item.trace_sha256)) : null,
+    ]);
+    card.appendChild(telemetry);
+
+    if (!verified.length && !rejected.length) {
+      card.appendChild(el("p", { class: "muted-note" }, item.status || "Tidak ada klaim yang dapat dikonfirmasi dari bukti kasus."));
+    }
+
+    for (const f of verified) {
+      card.appendChild(renderVerifiedFindingCard(f));
+    }
+    for (const f of rejected) {
+      card.appendChild(renderRejectedFindingCard(f));
+    }
+
+    if (Array.isArray(item.trace) && item.trace.length) {
       card.appendChild(
-        el("div", { class: "card-head-row" }, [
-          el("h3", { class: "block-title" }, item.query),
-          el("span", { class: "status-tag " + (item.mode === "local" ? "tag-info" : "tag-warn") }, `Mode: ${item.mode}`),
+        el("details", { class: "trace-details" }, [
+          el("summary", null, `Lihat Jejak Audit (${item.trace.length} baris agent_trace.jsonl)`),
+          el("pre", { class: "code-block" }, item.trace.map((r) => JSON.stringify(r)).join("\n")),
         ])
       );
+    }
 
-      const telemetry = el("div", { class: "telemetry-strip" }, [
-        el("span", null, `Kasus: ${item.case_id}`),
-        el("span", null, `Status: ${item.status}`),
-        el("span", null, `Tool: ${item.tool_calls}`),
-        el("span", null, `Terverifikasi: ${verified.length}`),
-        el("span", null, `Ditolak: ${rejected.length}`),
-        inf ? el("span", { class: "mono" }, `Model: ${inf.model} (${inf.eval_count || 0} tok, ${((inf.total_duration || 0) / 1e9).toFixed(2)} dtk)`) : null,
-        item.trace_sha256 ? el("span", { class: "mono" }, "trace: " + shortHash(item.trace_sha256)) : null,
-      ]);
-      card.appendChild(telemetry);
+    return card;
+  }
 
-      if (!verified.length && !rejected.length) {
-        card.appendChild(el("p", { class: "muted-note" }, item.status || "Tidak ada klaim yang dapat dikonfirmasi dari bukti kasus."));
-      }
+  function renderAskResults() {
+    const mainBox = $("ask-results");
+    const popupBox = $("popup-ask-results");
+    if (!state.askHistory.length) return;
 
-      for (const f of verified) {
-        const box = el("div", { class: "inspector-card" });
-        box.appendChild(
-          el("div", { class: "node-head" }, [
-            el("strong", null, `${f.alert_id || "Temuan"} (${f.tactic || "Sintesis"})`),
-            el("span", { class: "status-tag tag-pass" }, "TERVERIFIKASI"),
-          ])
-        );
-        box.appendChild(el("p", { class: "muted-note" }, f.claim));
-        if (Array.isArray(f.citations) && f.citations.length) {
-          const cites = el("div", { class: "citation-list" });
-          for (const c of f.citations) cites.appendChild(el("span", { class: "citation-chip" }, c));
-          box.appendChild(cites);
-        }
-        if (f.filter) {
-          const btn = el("button", { type: "button", class: "btn-small" }, "Salin Filter");
-          btn.addEventListener("click", () => copyText(f.filter, btn));
-          box.appendChild(el("div", { class: "filter-box" }, [el("code", null, f.filter), btn]));
-        }
-        card.appendChild(box);
-      }
-
-      for (const f of rejected) {
-        card.appendChild(
-          el("div", { class: "inspector-card quarantine-card" }, [
-            el("div", { class: "node-head" }, [
-              el("strong", null, "Klaim Ditolak Verifier"),
-              el("span", { class: "status-tag tag-fail" }, "TIDAK TERVERIFIKASI"),
-            ]),
-            el("p", { class: "muted-note" }, f.reason || "Sitasi tidak konsisten dengan bukti sumber."),
-          ])
-        );
-      }
-
-      container.appendChild(card);
+    if (mainBox) {
+      clearEl(mainBox);
+      for (const item of state.askHistory) mainBox.appendChild(buildAskAnswerCard(item));
+    }
+    if (popupBox) {
+      clearEl(popupBox);
+      for (const item of state.askHistory) popupBox.appendChild(buildAskAnswerCard(item));
     }
   }
 
@@ -1276,6 +1590,18 @@
     const tbody = $("local-cases-tbody");
     $("local-cases-count").textContent = `${state.cases.length} kasus ditemukan`;
     clearEl(tbody);
+
+    // Sync WORM upload case selector with real local cases
+    const wormSelect = $("worm-source-case");
+    if (wormSelect) {
+      const prevVal = wormSelect.value;
+      clearEl(wormSelect);
+      wormSelect.appendChild(el("option", { value: "" }, "Unggah berkas PCAP baru di sebelah kanan"));
+      for (const c of state.cases) {
+        wormSelect.appendChild(el("option", { value: c.case_id }, `${c.label} (${c.file_name})`));
+      }
+      if (state.cases.some((c) => c.case_id === prevVal)) wormSelect.value = prevVal;
+    }
 
     if (!state.cases.length) {
       tbody.appendChild(
@@ -1407,6 +1733,110 @@
     } finally {
       btn.disabled = false;
       btn.textContent = "Impor & Verifikasi";
+    }
+  }
+
+  async function connectAzureInteractive() {
+    const btn = $("btn-azure-connect");
+    const banner = $("azure-auth-banner");
+    btn.disabled = true;
+    btn.textContent = "Menunggu login browser Microsoft...";
+    if (banner) {
+      banner.textContent = "Membuka halaman login Microsoft Entra ID (@student.its.ac.id) di browser. Selesaikan sign-in lalu kembali ke tab ini.";
+      banner.hidden = false;
+    }
+    try {
+      const res = await apiJson("/api/azure/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      showToast("Terhubung ke Azure Vault: " + (res.username || res.storage_account));
+      await loadStatus();
+      await loadAzureCases();
+    } catch (err) {
+      showToast("Login Azure belum berhasil: " + err.message);
+      if (banner) {
+        banner.textContent = "Gagal menghubungkan Azure: " + err.message;
+        banner.hidden = false;
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Hubungkan Azure (@student.its.ac.id)";
+    }
+  }
+
+  async function logoutAzureSession() {
+    const btn = $("btn-azure-logout");
+    btn.disabled = true;
+    try {
+      await apiJson("/api/azure/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      state.azureData = null;
+      await loadStatus();
+      await loadAzureCases();
+      showToast("Sesi Azure lokal telah diputus.");
+    } catch (err) {
+      showToast("Gagal memutus sesi Azure: " + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleWormUploadSubmit(ev) {
+    ev.preventDefault();
+    const confirmBox = $("worm-confirm");
+    const statusEl = $("worm-upload-status");
+    const slug = ($("worm-case-slug").value || "").trim();
+    const sourceCase = $("worm-source-case").value;
+    const fileInput = $("worm-pcap-file");
+    const btn = $("btn-worm-upload");
+
+    if (!confirmBox.checked) {
+      showToast("Centang konfirmasi WORM 20 hari sebelum mengunggah bukti.");
+      return;
+    }
+    if (!slug) {
+      showToast("Isi nama folder kasus tujuan.");
+      return;
+    }
+    const hasFile = Boolean(fileInput.files && fileInput.files.length > 0);
+    if (!hasFile && !sourceCase) {
+      showToast("Pilih kasus lokal atau unggah berkas PCAP/PCAPNG.");
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Mengunggah ke WORM...";
+    statusEl.textContent = "Mengirim bukti ke container evidence...";
+    try {
+      let res;
+      if (hasFile) {
+        const fd = new FormData();
+        fd.append("pcap", fileInput.files[0]);
+        fd.append("case_slug", slug);
+        fd.append("confirm_worm", "true");
+        res = await apiJson("/api/azure/upload", { method: "POST", body: fd });
+      } else {
+        res = await apiJson("/api/azure/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ case_id: sourceCase, case_slug: slug, confirm_worm: true }),
+        });
+      }
+      statusEl.textContent = `Tersimpan di ${res.blob || slug}. Worker Azure otomatis terpicu.`;
+      showToast("Bukti berhasil diunggah ke Azure WORM.");
+      confirmBox.checked = false;
+      await loadAzureCases();
+    } catch (err) {
+      statusEl.textContent = "Gagal: " + err.message;
+      showToast("Upload Azure WORM gagal: " + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Unggah Bukti ke Azure WORM";
     }
   }
 
@@ -1591,17 +2021,80 @@
     });
 
     $("btn-zoom-in").addEventListener("click", () => {
-      state.zoom = Math.min(1.2, Math.round((state.zoom + 0.1) * 10) / 10);
+      const curPct = Math.round(state.zoom * 100);
+      const next = ZOOM_STEPS.find((s) => s > curPct) || ZOOM_STEPS[ZOOM_STEPS.length - 1];
+      state.zoom = next / 100;
       applyZoom();
     });
     $("btn-zoom-out").addEventListener("click", () => {
-      state.zoom = Math.max(0.7, Math.round((state.zoom - 0.1) * 10) / 10);
+      const curPct = Math.round(state.zoom * 100);
+      const prevSteps = ZOOM_STEPS.filter((s) => s < curPct);
+      const prev = prevSteps.length ? prevSteps[prevSteps.length - 1] : ZOOM_STEPS[0];
+      state.zoom = prev / 100;
       applyZoom();
     });
     $("btn-zoom-reset").addEventListener("click", () => {
       state.zoom = 1;
       applyZoom();
     });
+    $("btn-zoom-fit").addEventListener("click", fitCanvas);
+
+    // Top runtime pill shortcuts
+    $("pill-ollama").addEventListener("click", openAiPopup);
+    $("pill-azure").addEventListener("click", () => {
+      switchView("azure");
+      const connectBtn = $("btn-azure-connect");
+      if (connectBtn) connectBtn.focus();
+    });
+
+    // Guided 4-step workflow actions
+    $("gstep-1").addEventListener("click", () => {
+      if (!state.activeCaseId) openRunDialog("upload");
+      else {
+        $("case-select").focus();
+        showToast("Pilih kasus di pemilih atas atau klik Analisis PCAP Baru untuk mengunggah PCAP.");
+      }
+    });
+    $("gstep-2").addEventListener("click", () => {
+      if (!state.activeCaseId) openRunDialog("demo");
+      else runLiveVerify($("btn-canvas-verify"));
+    });
+    $("gstep-3").addEventListener("click", () => {
+      switchView(state.view === "pipeline" ? "timeline" : "pipeline");
+    });
+    $("gstep-4").addEventListener("click", () => {
+      if (state.caseDetail && state.caseDetail.report && state.caseDetail.report.pdf_url) {
+        window.open(state.caseDetail.report.pdf_url, "_blank", "noopener");
+      }
+      openAiPopup();
+    });
+
+    // Floating AI Forensic Assistant Pop-Up
+    $("btn-ai-fab").addEventListener("click", toggleAiPopup);
+    $("btn-ai-close").addEventListener("click", closeAiPopup);
+    $("btn-ai-expand").addEventListener("click", () => {
+      $("ai-popup").classList.toggle("is-expanded");
+    });
+    document.querySelectorAll("[data-popup-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("popup-ask-input").value = btn.dataset.popupPrompt;
+        $("popup-ask-input").focus();
+      });
+    });
+    $("popup-ask-form").addEventListener("submit", handlePopupAskSubmit);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("ai-popup") && !$("ai-popup").hidden) {
+        closeAiPopup();
+        $("btn-ai-fab").focus();
+      }
+    });
+
+    // Azure live connect, logout & WORM upload
+    $("btn-azure-connect").addEventListener("click", connectAzureInteractive);
+    $("btn-azure-logout").addEventListener("click", logoutAzureSession);
+    $("azure-worm-form").addEventListener("submit", handleWormUploadSubmit);
+
+    window.addEventListener("resize", scheduleEdgeRecompute);
 
     $("btn-open-run").addEventListener("click", () => openRunDialog("upload"));
     $("rail-btn-run").addEventListener("click", () => openRunDialog("upload"));
@@ -1658,9 +2151,13 @@
 
   async function init() {
     bindEvents();
-    drawCanvasWires();
+    setupCanvasObservers();
+    fitCanvas();
+    scheduleEdgeRecompute();
     await loadStatus();
     await loadCases();
+    fitCanvas();
+    scheduleEdgeRecompute();
   }
 
   document.addEventListener("DOMContentLoaded", init);

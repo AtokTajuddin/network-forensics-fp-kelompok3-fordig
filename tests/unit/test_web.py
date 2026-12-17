@@ -119,11 +119,18 @@ class TestWebStudioServer(unittest.TestCase):
             for forbidden in ("fonts.googleapis.com", "unpkg.com", "jsdelivr.net", "cdnjs.cloudflare.com"):
                 self.assertNotIn(forbidden, text)
 
-        # Ensure zero em-dashes or div onclick anti-patterns in UI markup + inline favicon
+        # Ensure zero em-dashes or div onclick anti-patterns in UI markup + inline favicon + V2 controls
         html = _http_request(f"{self.base}/")[2].decode("utf-8")
         self.assertIn('<html lang="id">', html)
         self.assertIn('rel="icon"', html)
+        self.assertIn('data-port="out-ok"', html)
+        self.assertIn('data-port="out-reject"', html)
+        self.assertIn('id="ai-popup"', html)
+        self.assertIn('id="btn-ai-fab"', html)
+        self.assertIn('id="keylog-help-box"', html)
+        self.assertIn('id="btn-azure-connect"', html)
         self.assertNotIn("\u2014", html)
+        self.assertNotIn("\u2013", html)
         self.assertNotIn("<div onclick", html.lower())
 
         # GET /favicon.ico returns 204 No Content (zero 404 console noise)
@@ -146,7 +153,12 @@ class TestWebStudioServer(unittest.TestCase):
         with mock.patch("nfp.web.server.probe_azure", return_value={
             "sdk_installed": True,
             "storage_account": "stnfpkel3ev1212",
+            "subscription_id": "efcd4c84-c375-46a9-8f97-83aaa0376f84",
+            "resource_groups": {"app": "rg-nfp-app", "evidence": "rg-nfp-evidence"},
             "connected": False,
+            "auth_source": None,
+            "username": None,
+            "has_cached_login": False,
             "error": "Tidak ada sesi login Azure",
         }):
             status, _, body = _http_request(f"{self.base}/api/status")
@@ -159,6 +171,9 @@ class TestWebStudioServer(unittest.TestCase):
         self.assertTrue(data["extractors"]["python_fallback"])
         self.assertIn("azure", data)
         self.assertEqual(data["azure"]["storage_account"], "stnfpkel3ev1212")
+        self.assertEqual(data["azure"]["subscription_id"], "efcd4c84-c375-46a9-8f97-83aaa0376f84")
+        self.assertIn("resource_groups", data["azure"])
+        self.assertIn("has_cached_login", data["azure"])
 
     def test_synthetic_demo_full_lifecycle_verify_ask_triage_and_artifacts(self) -> None:
         case_id = self._run_synthetic_case("unit-lifecycle")
@@ -398,7 +413,7 @@ class TestWebStudioServer(unittest.TestCase):
         self.assertEqual(detail["agent"]["verified_count"], 0)
         self.assertEqual(detail["agent"]["rejected_count"], 0)
 
-        # 2. Case without custody.jsonl containing citation-less verified=True claim -> downgraded
+        # 2. Case without custody.jsonl containing BOTH citation-less AND cited forged verified=True claims -> ALL downgraded
         nocust_dir = self.cases_dir / "nocustody-case"
         nocust_dir.mkdir(parents=True)
         (nocust_dir / "manifest.json").write_text(json.dumps({"file": "a.pcap", "packets": 1}), encoding="utf-8")
@@ -409,19 +424,28 @@ class TestWebStudioServer(unittest.TestCase):
                 "mode": "local",
                 "findings": [
                     {"verified": True, "claim": "Klaim tanpa sitasi.", "citations": []},
+                    {"verified": True, "claim": "Klaim palsu bersitasi palsu.", "citations": ["alert:FAKE"]},
                 ],
             }),
             encoding="utf-8",
         )
+        st_nc_list, _, nc_list_body = _http_request(f"{self.base}/api/cases")
+        self.assertEqual(st_nc_list, 200)
+        nc_summary = next(c for c in json.loads(nc_list_body)["cases"] if c["case_id"] == "nocustody-case")
+        self.assertEqual(nc_summary["verified_count"], 0)
+        self.assertEqual(nc_summary["rejected_count"], 2)
+
         st_nc, _, nc_body = _http_request(f"{self.base}/api/cases/nocustody-case")
         self.assertEqual(st_nc, 200)
         nc = json.loads(nc_body)
         self.assertFalse(nc["agent"]["handoff_verified"])
         self.assertTrue(nc["agent"]["handoff_error"])
         self.assertEqual(nc["agent"]["verified_count"], 0)
-        self.assertEqual(nc["agent"]["rejected_count"], 1)
-        self.assertFalse(nc["agent"]["findings"][0]["verified"])
-        self.assertEqual(nc["agent"]["findings"][0]["claim"], "TIDAK TERVERIFIKASI")
+        self.assertEqual(nc["agent"]["rejected_count"], 2)
+        for item in nc["agent"]["findings"]:
+            self.assertFalse(item["verified"])
+            self.assertEqual(item["claim"], "TIDAK TERVERIFIKASI")
+            self.assertEqual(item["citations"], [])
 
     def test_safe_slug_edge_cases_and_discoverability(self) -> None:
         for raw in ("qa-lab1", "triage-01", "_sample", "test..v2", "runtime", "..."):
@@ -516,6 +540,24 @@ class TestWebStudioServer(unittest.TestCase):
         )
         self.assertEqual(st_v415, 415)
 
+        # Stress test 30x 4KB early POST rejections (403 Origin & 415 Content-Type) -> 0 WinError 10053 resets
+        payload_4k = (b'{"pad":"' + b"x" * 4080 + b'"}')
+        for _ in range(30):
+            st_403, _, _ = _http_request(
+                f"{self.base}/api/cases/run",
+                method="POST",
+                data=payload_4k,
+                headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_403, 403)
+            st_415, _, _ = _http_request(
+                f"{self.base}/api/cases/run",
+                method="POST",
+                data=payload_4k,
+                headers={"Origin": self.base, "Content-Type": "text/plain"},
+            )
+            self.assertEqual(st_415, 415)
+
     def test_sqlite_hash_in_path_and_dotted_frame_column(self) -> None:
         tricky_dir = self.cases_dir / "dir#with#hash"
         tricky_dir.mkdir(parents=True)
@@ -530,6 +572,209 @@ class TestWebStudioServer(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["frame_number"], 7)
         self.assertEqual(rows[0]["src_ip"], "10.0.0.1")
+
+    def test_azure_connect_logout_and_worm_upload_guards(self) -> None:
+        import nfp.azure_client as az_mod
+
+        # 1. Cross-origin CSRF blocked on /api/azure/connect
+        st_csrf, _, _ = _http_request(
+            f"{self.base}/api/azure/connect",
+            method="POST",
+            data=b"{}",
+            headers={"Origin": "https://attacker.example", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_csrf, 403)
+
+        # 2. Successful /api/azure/connect with mocked interactive login
+        fake_connected = {
+            "sdk_installed": True,
+            "storage_account": "stnfpkel3ev1212",
+            "subscription_id": "efcd4c84-c375-46a9-8f97-83aaa0376f84",
+            "resource_groups": {"app": "rg-nfp-app", "evidence": "rg-nfp-evidence"},
+            "connected": True,
+            "auth_source": "interactive_browser",
+            "username": "5027241036@student.its.ac.id",
+            "has_cached_login": True,
+            "error": None,
+        }
+        with mock.patch.object(az_mod, "login_azure_interactive", create=True, return_value=fake_connected):
+            st_c, _, c_body = _http_request(
+                f"{self.base}/api/azure/connect",
+                method="POST",
+                data=b"{}",
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+        self.assertEqual(st_c, 200, c_body.decode("utf-8", errors="replace"))
+        c_data = json.loads(c_body)
+        self.assertTrue(c_data["connected"])
+        self.assertEqual(c_data["username"], "5027241036@student.its.ac.id")
+
+        # 3. /api/azure/logout calls logout_azure and returns disconnected status
+        fake_off = {**fake_connected, "connected": False, "has_cached_login": False, "username": None}
+        with mock.patch.object(az_mod, "logout_azure", create=True, return_value=None) as m_logout, \
+             mock.patch("nfp.web.server.probe_azure", return_value=fake_off):
+            st_l, _, l_body = _http_request(
+                f"{self.base}/api/azure/logout",
+                method="POST",
+                data=b"{}",
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+        self.assertEqual(st_l, 200)
+        self.assertTrue(m_logout.called)
+        self.assertFalse(json.loads(l_body)["connected"])
+
+        # 4. /api/azure/upload rejects confirm_worm != true (JSON and multipart)
+        case_id = self._run_synthetic_case("worm-test")
+        with mock.patch.object(az_mod, "upload_evidence_to_azure", create=True) as m_up:
+            st_no_worm, _, _ = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=json.dumps({"case_id": case_id, "case_slug": "demo-worm", "confirm_worm": False}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_no_worm, 400)
+            self.assertFalse(m_up.called)
+
+            mp_no, mp_ct = _multipart_body(
+                "----WormNoConfirm",
+                {"case_slug": "demo-worm", "confirm_worm": "false"},
+                {"pcap": ("sample.pcap", _build_minimal_pcap_bytes())},
+            )
+            st_mp_no, _, _ = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=mp_no,
+                headers={"Origin": self.base, "Content-Type": mp_ct},
+            )
+            self.assertEqual(st_mp_no, 400)
+            self.assertFalse(m_up.called)
+
+            # 5. /api/azure/upload succeeds with confirm_worm=true
+            m_up.return_value = {"uploaded": True, "blob": "evidence/demo-worm/sample.pcap", "sha256": "a" * 64}
+            st_ok, _, ok_body = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=json.dumps({"case_id": case_id, "case_slug": "demo-worm", "confirm_worm": True}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_ok, 200, ok_body.decode("utf-8", errors="replace"))
+            self.assertTrue(m_up.called)
+            self.assertEqual(json.loads(ok_body)["blob"], "evidence/demo-worm/sample.pcap")
+
+            # 6. Duplicate WORM blob returns 409 Conflict
+            m_up.side_effect = FileExistsError("blob already exists")
+            st_dup, _, _ = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=json.dumps({"case_id": case_id, "case_slug": "demo-worm", "confirm_worm": True}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_dup, 409)
+
+            # 7. ValueError from upload_evidence_to_azure maps to 400 Bad Request
+            m_up.side_effect = ValueError("format tidak didukung")
+            st_val, _, _ = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=json.dumps({"case_id": case_id, "case_slug": "demo-worm", "confirm_worm": True}).encode("utf-8"),
+                headers={"Origin": self.base, "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_val, 400)
+
+            # 8. Strict validation: .cap rejected 400, case_slug traversal rejected 400
+            m_up.reset_mock()
+            m_up.side_effect = None
+            mp_cap, mp_cap_ct = _multipart_body(
+                "----WormCap",
+                {"case_slug": "demo-worm", "confirm_worm": "true"},
+                {"pcap": ("capture.cap", _build_minimal_pcap_bytes())},
+            )
+            st_cap, _, _ = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=mp_cap,
+                headers={"Origin": self.base, "Content-Type": mp_cap_ct},
+            )
+            self.assertEqual(st_cap, 400)
+            self.assertFalse(m_up.called)
+
+            for bad_slug in ("../escape", "a/b", ""):
+                st_bad_slug, _, _ = _http_request(
+                    f"{self.base}/api/azure/upload",
+                    method="POST",
+                    data=json.dumps({"case_id": case_id, "case_slug": bad_slug, "confirm_worm": True}).encode("utf-8"),
+                    headers={"Origin": self.base, "Content-Type": "application/json"},
+                )
+                self.assertEqual(st_bad_slug, 400, f"Expected 400 for case_slug={bad_slug!r}")
+
+            # 9. Multipart upload uses temp staging with clean filename & leaves 0 orphan files in _uploads
+            uploads_dir = self.cases_dir / "_uploads"
+            before_files = set(p.name for p in uploads_dir.iterdir()) if uploads_dir.is_dir() else set()
+            seen_names: list[str] = []
+
+            def _capture_upload(p, slug, **kw):
+                seen_names.append(Path(p).name)
+                return {"uploaded": True, "blob": f"evidence/{slug}/{Path(p).name}"}
+
+            m_up.side_effect = _capture_upload
+            mp_ok, mp_ok_ct = _multipart_body(
+                "----WormOk",
+                {"case_slug": "demo-worm", "confirm_worm": "true"},
+                {"pcap": ("sample.pcap", _build_minimal_pcap_bytes())},
+            )
+            st_mp_ok, _, mp_ok_body = _http_request(
+                f"{self.base}/api/azure/upload",
+                method="POST",
+                data=mp_ok,
+                headers={"Origin": self.base, "Content-Type": mp_ok_ct},
+            )
+            self.assertEqual(st_mp_ok, 200, mp_ok_body.decode("utf-8", errors="replace"))
+            self.assertEqual(seen_names, ["sample.pcap"])
+            after_files = set(p.name for p in uploads_dir.iterdir()) if uploads_dir.is_dir() else set()
+            self.assertEqual(before_files, after_files)
+
+    def test_rejected_finding_preserves_structured_mismatch_and_locks_claim(self) -> None:
+        case_id = self._run_synthetic_case("mismatch-preserve")
+        verified_stub = {
+            "mode": "local",
+            "requested_mode": "local",
+            "status": "ok",
+            "truncated": False,
+            "tool_calls": 1,
+            "findings": [
+                {
+                    "verified": False,
+                    "claim": "Teks bebas tidak terpercaya tidak boleh lolos",
+                    "reason": "Kandidat A-04 (UID CdemoHttp, frame 7) gagal: aliran paket tidak cocok.",
+                    "alert_id": "A-04",
+                    "zeek_uid": "CdemoHttp",
+                    "frame_number": 7,
+                    "citations": ["should-be-stripped"],
+                    "mismatch": {
+                        "checks_failed": ["packet_not_in_conn"],
+                        "candidate": {"alert_id": "A-04", "zeek_uid": "CdemoHttp", "frame_number": 7},
+                        "expected": {"zeek_conn": "10.0.0.7:51000 -> 192.0.2.80:80 (tcp)"},
+                        "observed": {"packet_flow": "10.0.0.9:52000 -> 192.0.2.53:53 (udp)"},
+                    },
+                }
+            ],
+        }
+        with mock.patch("nfp.web.server.verify_handoff", return_value=verified_stub):
+            st, _, body = _http_request(f"{self.base}/api/cases/{case_id}")
+        self.assertEqual(st, 200)
+        detail = json.loads(body)
+        self.assertTrue(detail["agent"]["handoff_verified"])
+        findings = detail["agent"]["findings"]
+        self.assertEqual(len(findings), 1)
+        rej = findings[0]
+        self.assertFalse(rej["verified"])
+        self.assertEqual(rej["claim"], "TIDAK TERVERIFIKASI")
+        self.assertEqual(rej["citations"], [])
+        self.assertEqual(rej["alert_id"], "A-04")
+        self.assertEqual(rej["zeek_uid"], "CdemoHttp")
+        self.assertEqual(rej["frame_number"], 7)
+        self.assertEqual(rej["mismatch"]["checks_failed"], ["packet_not_in_conn"])
+        self.assertIn("packet_flow", rej["mismatch"]["observed"])
 
 
 if __name__ == "__main__":

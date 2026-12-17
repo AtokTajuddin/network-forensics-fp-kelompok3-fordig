@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import threading
 import urllib.parse
 import webbrowser
@@ -79,6 +80,7 @@ PCAP_MAGICS = (
 )
 
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+WORM_CASE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SKIP_DIR_NAMES = {
     "runtime",
     "zeek",
@@ -288,23 +290,40 @@ def probe_extractors() -> dict[str, Any]:
     }
 
 
+DEFAULT_SUBSCRIPTION_ID = "efcd4c84-c375-46a9-8f97-83aaa0376f84"
+DEFAULT_RESOURCE_GROUPS = {"app": "rg-nfp-app", "evidence": "rg-nfp-evidence"}
+
+
 def probe_azure(storage_account: str) -> dict[str, Any]:
+    defaults = {
+        "subscription_id": DEFAULT_SUBSCRIPTION_ID,
+        "resource_groups": dict(DEFAULT_RESOURCE_GROUPS),
+        "auth_source": None,
+        "username": None,
+        "has_cached_login": False,
+    }
     try:
         from nfp.azure_client import azure_status  # type: ignore[import-not-found]
 
         status = azure_status(storage_account)
         if isinstance(status, dict):
+            rgs = status.get("resource_groups")
             return {
                 "sdk_installed": bool(status.get("sdk_installed", False)),
                 "storage_account": str(status.get("storage_account") or storage_account),
+                "subscription_id": str(status.get("subscription_id") or DEFAULT_SUBSCRIPTION_ID),
+                "resource_groups": dict(rgs) if isinstance(rgs, dict) else dict(DEFAULT_RESOURCE_GROUPS),
                 "connected": bool(status.get("connected", False)),
+                "auth_source": status.get("auth_source") or status.get("auth_method"),
+                "username": status.get("username"),
+                "has_cached_login": bool(status.get("has_cached_login", False)),
                 "error": status.get("error"),
-                "auth_method": status.get("auth_method"),
             }
     except ImportError:
         pass
     except Exception as exc:
         return {
+            **defaults,
             "sdk_installed": importlib.util.find_spec("azure.storage.blob") is not None,
             "storage_account": storage_account,
             "connected": False,
@@ -317,16 +336,18 @@ def probe_azure(storage_account: str) -> dict[str, Any]:
     )
     if not sdk_installed:
         return {
+            **defaults,
             "sdk_installed": False,
             "storage_account": storage_account,
             "connected": False,
             "error": "Paket azure-storage-blob / azure-identity belum terpasang.",
         }
     return {
+        **defaults,
         "sdk_installed": True,
         "storage_account": storage_account,
         "connected": False,
-        "error": "Sesi Azure belum terhubung. Masuk menggunakan Azure CLI (az login) atau Managed Identity (AZURE_CLIENT_ID).",
+        "error": "Sesi Azure belum terhubung. Masuk menggunakan Entra ID (Hubungkan Azure / az login) atau Managed Identity.",
     }
 
 
@@ -505,24 +526,83 @@ class _UnsupportedMediaTypeError(Exception):
     """Raised when a JSON endpoint receives a non-JSON Content-Type."""
 
 
-def _sanitize_untrusted_findings(raw_findings: Any) -> list[dict[str, Any]]:
-    """Downgrade citation-less verified claims when custody.jsonl is absent."""
+def _sanitize_mismatch(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    checks = raw.get("checks_failed")
+    if isinstance(checks, list):
+        out["checks_failed"] = [str(c) for c in checks if isinstance(c, str) and c.strip()]
+    for key in ("candidate", "expected", "observed"):
+        section = raw.get(key)
+        if isinstance(section, dict):
+            clean_sec: dict[str, Any] = {}
+            for k, v in section.items():
+                if isinstance(k, str) and isinstance(v, (str, int, float, bool)):
+                    clean_sec[k] = v
+                elif isinstance(k, str) and isinstance(v, list):
+                    clean_sec[k] = [x for x in v[:12] if isinstance(x, (str, int, float, bool))]
+            if clean_sec:
+                out[key] = clean_sec
+    return out or None
+
+
+def _sanitize_rejected_item(item: dict[str, Any], *, default_reason: str | None = None) -> dict[str, Any]:
+    """Lock untrusted claim text on rejected items while preserving structured verifier diagnostics."""
+    out: dict[str, Any] = {
+        "verified": False,
+        "claim": "TIDAK TERVERIFIKASI",
+        "reason": str(item.get("reason") or default_reason or "Sitasi tidak konsisten dengan bukti sumber."),
+        "tactic": "",
+        "attack": [],
+        "citations": [],
+    }
+    if isinstance(item.get("alert_id"), str) and item["alert_id"].strip():
+        out["alert_id"] = item["alert_id"].strip()
+    if isinstance(item.get("zeek_uid"), str) and item["zeek_uid"].strip():
+        out["zeek_uid"] = item["zeek_uid"].strip()
+    if type(item.get("frame_number")) is int and item["frame_number"] >= 1:
+        out["frame_number"] = item["frame_number"]
+    mismatch = _sanitize_mismatch(item.get("mismatch"))
+    if mismatch is not None:
+        out["mismatch"] = mismatch
+    return out
+
+
+def _sanitize_finding_list(raw_findings: Any, *, downgrade_no_custody: bool = False) -> list[dict[str, Any]]:
     if not isinstance(raw_findings, list):
         return []
     out: list[dict[str, Any]] = []
     for item in raw_findings:
         if not isinstance(item, dict):
             continue
-        copy_item = dict(item)
-        cites = copy_item.get("citations")
-        has_citations = isinstance(cites, list) and any(isinstance(c, str) and c.strip() for c in cites)
-        if copy_item.get("verified") is True and not has_citations:
-            copy_item["verified"] = False
-            copy_item["claim"] = "TIDAK TERVERIFIKASI"
-            copy_item["citations"] = []
-            copy_item["reason"] = "Klaim tanpa sitasi diturunkan karena custody.jsonl belum tersedia."
-        out.append(copy_item)
+        if item.get("verified") is True:
+            cites = item.get("citations")
+            has_citations = isinstance(cites, list) and any(isinstance(c, str) and c.strip() for c in cites)
+            if downgrade_no_custody and not has_citations:
+                out.append(
+                    _sanitize_rejected_item(
+                        item,
+                        default_reason="Klaim tanpa sitasi diturunkan karena custody.jsonl belum tersedia.",
+                    )
+                )
+            else:
+                out.append(dict(item))
+        else:
+            out.append(_sanitize_rejected_item(item))
     return out
+
+
+def _sanitize_untrusted_findings(raw_findings: Any) -> list[dict[str, Any]]:
+    """Downgrade every finding when custody.jsonl is absent so no forged claim leaks as verified."""
+    if not isinstance(raw_findings, list):
+        return []
+    reason = "custody.jsonl belum ada sehingga klaim tidak dapat diverifikasi oleh verify_handoff()."
+    return [
+        _sanitize_rejected_item(item, default_reason=reason)
+        for item in raw_findings
+        if isinstance(item, dict)
+    ]
 
 
 def _load_verified_agent(
@@ -580,8 +660,7 @@ def _load_verified_agent(
             try:
                 verified_report = verify_handoff(case_dir)
                 handoff_verified = True
-                raw_f = verified_report.get("findings")
-                findings = [dict(f) for f in raw_f if isinstance(f, dict)] if isinstance(raw_f, list) else []
+                findings = _sanitize_finding_list(verified_report.get("findings"), downgrade_no_custody=False)
             except Exception as exc:
                 handoff_verified = False
                 handoff_error = str(exc) or type(exc).__name__
@@ -1231,6 +1310,7 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         *,
         csp: str = STUDIO_CSP,
+        close_connection: bool = False,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -1240,20 +1320,55 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-cache")
+        if close_connection:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _send_json(self, status: int, payload: Any, *, close_connection: bool = False) -> None:
         body = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8")
+        self._send_bytes(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            close_connection=close_connection,
+        )
+
+    def _drain_unread_body(self, max_drain: int = MAX_JSON_BYTES) -> None:
+        if getattr(self, "command", None) != "POST" or getattr(self, "_body_consumed", False):
+            return
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            self._body_consumed = True
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return
+        if 0 < length <= max_drain:
+            remaining = length
+            try:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+            self._body_consumed = True
 
     def _send_error_json(self, status: int, message: str, **extra: Any) -> None:
+        is_too_large = int(status) == int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        if not is_too_large:
+            self._drain_unread_body()
         payload = {"error": message, **extra}
-        self._send_json(status, payload)
+        self._send_json(status, payload, close_connection=is_too_large)
 
     def _read_body(self, max_bytes: int) -> bytes:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
+            self._body_consumed = True
             return b""
         try:
             length = int(raw_len)
@@ -1263,7 +1378,9 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Content-Length negatif.")
         if length > max_bytes:
             raise OverflowError(f"Ukuran payload melebihi batas {max_bytes} byte.")
-        return self.rfile.read(length) if length else b""
+        data = self.rfile.read(length) if length else b""
+        self._body_consumed = True
+        return data
 
     def _check_post_origin(self) -> bool:
         origin = (self.headers.get("Origin") or "").strip()
@@ -1357,6 +1474,7 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "Endpoint tidak ditemukan.")
 
     def do_POST(self) -> None:
+        self._body_consumed = False
         if not self._check_post_origin():
             self._send_error_json(
                 HTTPStatus.FORBIDDEN,
@@ -1377,6 +1495,18 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
 
         if raw_path == "/api/azure/import":
             self._handle_azure_import()
+            return
+
+        if raw_path == "/api/azure/connect":
+            self._handle_azure_connect()
+            return
+
+        if raw_path == "/api/azure/logout":
+            self._handle_azure_logout()
+            return
+
+        if raw_path == "/api/azure/upload":
+            self._handle_azure_upload()
             return
 
         parts = [p for p in raw_path.split("/") if p]
@@ -1871,6 +2001,260 @@ class NFPRequestHandler(BaseHTTPRequestHandler):
                 "result": res if isinstance(res, dict) else {"imported": True},
             },
         )
+
+    def _handle_azure_connect(self) -> None:
+        try:
+            _ = self._read_json_body()
+        except _UnsupportedMediaTypeError as exc:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+            return
+        except (ValueError, OverflowError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        try:
+            import inspect
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+        except ImportError:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Modul nfp.azure_client belum terpasang.",
+            )
+            return
+
+        login_fn = getattr(azure_mod, "login_azure_interactive", None)
+        if login_fn is None:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Fungsi login interaktif Azure (login_azure_interactive) belum tersedia.",
+            )
+            return
+
+        try:
+            sig = inspect.signature(login_fn)
+            kwargs: dict[str, Any] = {}
+            if "account" in sig.parameters:
+                kwargs["account"] = self.server.storage_account
+            elif "storage_account" in sig.parameters:
+                kwargs["storage_account"] = self.server.storage_account
+            result = login_fn(**kwargs)
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                f"Login interaktif Azure gagal atau dibatalkan: {exc}",
+                azure=probe_azure(self.server.storage_account),
+            )
+            return
+
+        status = result if isinstance(result, dict) else probe_azure(self.server.storage_account)
+        status.setdefault("storage_account", self.server.storage_account)
+        status.setdefault("subscription_id", DEFAULT_SUBSCRIPTION_ID)
+        status.setdefault("resource_groups", dict(DEFAULT_RESOURCE_GROUPS))
+        if status.get("connected"):
+            self._send_json(HTTPStatus.OK, status)
+        else:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    **status,
+                    "error": status.get("error") or "Login selesai tetapi koneksi ke storage account belum berhasil.",
+                },
+            )
+
+    def _handle_azure_logout(self) -> None:
+        try:
+            _ = self._read_json_body()
+        except _UnsupportedMediaTypeError as exc:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+            return
+        except (ValueError, OverflowError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        try:
+            import inspect
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+        except ImportError:
+            self._send_json(HTTPStatus.OK, probe_azure(self.server.storage_account))
+            return
+
+        logout_fn = getattr(azure_mod, "logout_azure", None)
+        if logout_fn is not None:
+            try:
+                sig = inspect.signature(logout_fn)
+                if "account" in sig.parameters:
+                    logout_fn(account=self.server.storage_account)
+                else:
+                    logout_fn()
+            except Exception as exc:
+                self._send_error_json(HTTPStatus.BAD_GATEWAY, f"Gagal menghapus sesi Azure: {exc}")
+                return
+
+        self._send_json(HTTPStatus.OK, probe_azure(self.server.storage_account))
+
+    def _find_case_evidence_pcap(self, case_dir: Path) -> Path | None:
+        allowed_roots = (WORKSPACE_ROOT.resolve(), self.server.cases_dir.resolve())
+        log_path = case_dir / LOG_NAME
+        if log_path.is_file() and not log_path.is_symlink():
+            entries, _, _ = read_chain(log_path.read_bytes())
+            for entry in entries:
+                if entry.get("action") == "evidence_registered" and entry.get("path"):
+                    raw_candidate = Path(str(entry["path"]))
+                    if raw_candidate.is_symlink():
+                        continue
+                    candidate = raw_candidate.resolve()
+                    if (
+                        candidate.is_file()
+                        and candidate.suffix.lower() in (".pcap", ".pcapng")
+                        and any(candidate.is_relative_to(root) for root in allowed_roots)
+                    ):
+                        return candidate
+        working = case_dir / "working"
+        if working.is_dir() and not working.is_symlink():
+            for ext in ("*.pcapng", "*.pcap"):
+                for item in sorted(working.glob(ext)):
+                    if item.is_symlink():
+                        continue
+                    if item.is_file():
+                        return item.resolve()
+        return None
+
+    def _handle_azure_upload(self) -> None:
+        try:
+            import inspect
+            import nfp.azure_client as azure_mod  # type: ignore[import-not-found]
+        except ImportError:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Modul nfp.azure_client belum terpasang.",
+            )
+            return
+
+        upload_fn = getattr(azure_mod, "upload_evidence_to_azure", None)
+        if upload_fn is None:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Fungsi upload WORM (upload_evidence_to_azure) belum tersedia.",
+            )
+            return
+
+        ctype = self.headers.get("Content-Type", "")
+        pcap_path: Path | None = None
+        case_slug = ""
+        staging_tmp: tempfile.TemporaryDirectory[str] | None = None
+
+        try:
+            if ctype.lower().startswith("multipart/form-data"):
+                try:
+                    raw_body = self._read_body(MAX_UPLOAD_BYTES)
+                    fields, files = _parse_multipart(ctype, raw_body)
+                except OverflowError as exc:
+                    self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+                    return
+                except ValueError as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+
+                if str(fields.get("confirm_worm") or "").strip().lower() != "true":
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "Konfirmasi eksplisit WORM 20 hari (confirm_worm=true) wajib dicentang sebelum mengunggah bukti.",
+                    )
+                    return
+
+                if "pcap" not in files:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Berkas PCAP wajib diunggah pada field 'pcap'.")
+                    return
+                orig_name, pcap_bytes = files["pcap"]
+                ext = Path(orig_name).suffix.lower()
+                if ext not in (".pcap", ".pcapng"):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Format berkas harus .pcap atau .pcapng.")
+                    return
+                if len(pcap_bytes) < 24 or pcap_bytes[:4] not in PCAP_MAGICS:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Header berkas bukan format PCAP/PCAPNG yang valid.")
+                    return
+
+                raw_slug = (fields.get("case_slug") or "").strip()
+                if not raw_slug or not WORM_CASE_SLUG_RE.fullmatch(raw_slug):
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "case_slug tidak valid: hanya huruf, angka, '-', '_' (1-64 karakter, tanpa '/' atau '..').",
+                    )
+                    return
+                case_slug = raw_slug
+
+                staging_tmp = tempfile.TemporaryDirectory(prefix="nfp-worm-")
+                safe_file = _safe_slug(Path(orig_name).stem, fallback="evidence") + ext
+                pcap_path = Path(staging_tmp.name) / safe_file
+                pcap_path.write_bytes(pcap_bytes)
+            else:
+                try:
+                    body = self._read_json_body()
+                except _UnsupportedMediaTypeError as exc:
+                    self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, str(exc))
+                    return
+                except (ValueError, OverflowError) as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+
+                if body.get("confirm_worm") is not True:
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "Konfirmasi eksplisit WORM 20 hari (confirm_worm: true) wajib diisi sebelum mengunggah bukti.",
+                    )
+                    return
+
+                case_id = str(body.get("case_id") or "").strip()
+                case_dir = resolve_case_dir(self.server.cases_dir, case_id) if case_id else None
+                if case_dir is None:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Pilih case_id lokal yang valid untuk diunggah ke WORM.")
+                    return
+
+                raw_slug = str(body.get("case_slug") if "case_slug" in body else case_id).strip()
+                if not raw_slug or not WORM_CASE_SLUG_RE.fullmatch(raw_slug):
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "case_slug tidak valid: hanya huruf, angka, '-', '_' (1-64 karakter, tanpa '/' atau '..').",
+                    )
+                    return
+                case_slug = raw_slug
+
+                pcap_path = self._find_case_evidence_pcap(case_dir)
+                if pcap_path is None:
+                    self._send_error_json(
+                        HTTPStatus.NOT_FOUND,
+                        f"Berkas PCAP (.pcap/.pcapng) bukti asli untuk kasus '{case_id}' tidak ditemukan pada disk lokal.",
+                    )
+                    return
+
+            try:
+                sig = inspect.signature(upload_fn)
+                call_kwargs: dict[str, Any] = {"confirm_worm": True}
+                if "account" in sig.parameters:
+                    call_kwargs["account"] = self.server.storage_account
+                elif "storage_account" in sig.parameters:
+                    call_kwargs["storage_account"] = self.server.storage_account
+                res = upload_fn(pcap_path, case_slug, **call_kwargs)
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            except Exception as exc:
+                if type(exc).__name__ in ("FileExistsError", "ResourceExistsError"):
+                    self._send_error_json(
+                        HTTPStatus.CONFLICT,
+                        f"Bukti sudah ada di container WORM immutable dan tidak dapat ditimpa: {exc}",
+                    )
+                    return
+                self._send_error_json(HTTPStatus.BAD_GATEWAY, f"Gagal mengunggah bukti ke Azure WORM: {exc}")
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                res if isinstance(res, dict) else {"uploaded": True, "case_slug": case_slug},
+            )
+        finally:
+            if staging_tmp is not None:
+                staging_tmp.cleanup()
 
 
 def create_server(
