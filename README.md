@@ -169,39 +169,66 @@ Antarmuka antarmodul dibekukan berbasis berkas terstruktur agar keempat domain d
 
 ## Antarmuka CLI dan Pembangkitan Dokumen
 
-Status implementasi saat ini:
-- `src/nfp/protect/` (Modul 2) dan `nfp verify` sudah berjalan dengan pustaka standar Python.
-- `src/nfp/report/` (Modul 5) sudah menghasilkan `timeline.html` dan `report.pdf` lewat `python -m nfp report --case <direktori>` (memerlukan `pip install -r requirements.txt`; contoh artefak ada di `tests/fixtures/kasus_contoh/`).
-- `src/nfp/agent/` (Lapisan 5b) sudah terhubung pada CLI bersama lewat `nfp triage` dan `nfp ask`. [Panduan triase dan verifikasi sitasi](docs/l5b-triage-agent.md) memuat kontrak data, pengujian, serta integrasi dengan Protect dan Report.
-- Worker cloud yang sudah berjalan adalah prototipe `worker/nfp.py`: Zeek + JA4 + tshark, dengan keluaran bundle STIX 2.1 dan stempel waktu RFC 3161.
-- Modul `collect`, `extract`, `detect`, dan perintah `nfp run` masih menunggu integrasi.
-- Selama belum ada paket instalasi, set `PYTHONPATH=src` sebelum menjalankan `python -m nfp`. Uji unit dan integrasi lokal: `python -m unittest discover -s tests/unit` dan `python -m unittest discover -s tests/integration -p test_agent_team.py`.
+Seluruh modul inti (Modul 1 sampai 5), Lapisan 5b, konektor Azure opsional, dan antarmuka Web Studio lokal terintegrasi melalui satu CLI bersama `python -m nfp`:
 
-Untuk menguji Lapisan 5b secara luring dengan data sintetis, jalankan dari akar repo di PowerShell dengan Python 3.11+.
+- `src/nfp/collect/` (Modul 1): validasi magic `.pcap`/`.pcapng`, deteksi Decryption Secrets Block (`0x0000000A`), validasi `--keylog` opsional, pembacaan metadata streaming, salinan kerja setelah hash bukti awal dicatat, dan `manifest.json`.
+- `src/nfp/protect/` (Modul 2): hash SHA-256 streaming, `custody.jsonl` berantai (`prev_hash`, `entry_hash`), proteksi penutupan dengan pemeriksaan ulang bukti (`evidence_rechecked`), dan verifikasi mandiri `nfp verify`.
+- `src/nfp/extract/` (Modul 3): ekstraktor multi-engine (`auto|native|docker|wsl|python`) menggunakan Zeek JSON + `tshark` (termasuk dekripsi TLS key log) atau fallback pure-Python streaming (`python-fallback`) untuk menghasilkan `zeek/*.log`, `hosts.json`, `http_objects/index.json` (`*.bin.quarantine`), dan `packets.sqlite`.
+- `src/nfp/detect/` (Modul 4): empat detektor aturan deterministik (Beacon C2, DNS tunneling, eksfiltrasi data, unduhan berkas eksekusi dan anomali TLS/JA4) dengan ambang eksternal di `rules/detectors.json` dan `rules/ja4_watchlist.json`.
+- `src/nfp/agent/` (Lapisan 5b): 5 tool read-only dengan batas maksimum 8 panggilan, Deterministic Citation Verifier, korelasi kronologis MITRE ATT&CK, verifikasi handoff `verify_handoff()`, dukungan Ollama lokal (`qwen2.5:7b` / `qwen2.5:1.5b`, timeout dapat diatur melalui `NFP_OLLAMA_TIMEOUT`, model melalui `NFP_OLLAMA_MODEL`), serta fallback otomatis ke `--ai-mode off`.
+- `src/nfp/report/` (Modul 5): dasbor `timeline.html` luring (`default-src 'none'`) dan `report.pdf` dengan validasi handoff Lapisan 5b serta atribusi metode aktual (`local` vs `off`).
+- `src/nfp/azure_client.py` dan `src/nfp/web/`: konektor opsional Azure Blob Storage (`stnfpkel3ev1212`, container `evidence` dan `cases`), verifikator Proof-Carrying STIX 2.1, serta Web Studio lokal (`python -m nfp web`).
+
+Selama belum ada paket instalasi, set `PYTHONPATH=src` sebelum menjalankan `python -m nfp`.
+
+### Ringkasan Perintah CLI
 
 ```powershell
 $env:PYTHONPATH = "src"
+
+# 1. Jalankan pipeline penuh pada berkas PCAP/PCAPNG nyata
+python -m nfp run --pcap evidence/case.pcapng --keylog evidence/sslkeys.log --out cases/case_01 --ai-mode local
+
+# 2. Jalankan ulang Modul 4 (Detect) saja pada direktori kasus terbuka
+python -m nfp detect --case cases/case_01 --config rules/detectors.json --watchlist rules/ja4_watchlist.json --register
+
+# 3. Verifikasi integritas bukti asli, artefak, dan rantai hash custody.jsonl
+python -m nfp verify --case cases/case_01 --head <sha256_akhir>
+
+# 4. Bangkitkan ulang timeline.html dan report.pdf (pakai --out untuk kasus tertutup)
+python -m nfp report --case cases/case_01 --out cases/case_01-report
+
+# 5. Triase kill-chain Lapisan 5b dan tanya jawab forensik berbasis sitasi terverifikasi
+python -m nfp triage --case cases/case_01 --ai-mode off
+python -m nfp ask --case cases/case_01 --query "Host mana yang pertama mengunduh payload?" --ai-mode local --head <sha256_akhir>
+
+# 6. Buka antarmuka Web Studio lokal (default http://127.0.0.1:8765)
+python -m nfp web --cases-dir cases --storage-account stnfpkel3ev1212
+```
+
+### Pengujian dan Validasi Lokal
+
+```powershell
+$env:PYTHONPATH = "src"
+
+# Validasi skema dan rentang aturan di rules/
+python .github/scripts/validate_rules.py rules
+
+# Uji unit, evaluasi ground truth (TP/FP/FN/Precision/Recall/F1), dan integrasi
+python -m unittest discover -s tests/unit
+python -m unittest discover -s tests/eval
+python -m unittest discover -s tests/integration
+python tests/eval/evaluate.py --synthetic
+
+# Uji cepat Lapisan 5b pada data sintetis tanpa PCAP
 $caseDir = python scripts/demo_agent.py
 python -m nfp triage --case $caseDir --ai-mode off
 python -m nfp ask --case $caseDir --query "frame 7" --ai-mode off
 ```
 
-Hasil triase memuat tiga sitasi valid dan satu sitasi yang ditolak. Setiap sesi disimpan di folder baru di luar kasus. Mode `local` mencoba Ollama di loopback dan kembali ke aturan luring bila gagal. Mode `api` beralih ke `off` karena API eksternal dinonaktifkan.
+Mode `local` menghubungi Ollama di loopback (`127.0.0.1:11434`, default mencoba `qwen2.5:7b` lalu `qwen2.5:1.5b` saat 404 atau timeout) dan kembali otomatis ke aturan luring (`off`) bila Ollama tidak aktif. Mode `api` selalu beralih ke `off` karena API eksternal dinonaktifkan.
 
-Contoh penggunaan setelah integrasi seluruh modul:
-
-```bash
-# 1. Jalankan pipeline (rencana CLI; default --ai-mode local, fallback otomatis ke off bila Ollama mati)
-python -m nfp run --pcap evidence/case.pcapng --keylog evidence/sslkeys.log --out cases/case_01 --ai-mode local
-
-# 2. Verifikasi integritas bukti asli dan rantai hash custody.jsonl secara mandiri
-python -m nfp verify --case cases/case_01
-
-# 3. Tanya jawab forensik berbasis bukti terverifikasi atas direktori kasus
-python -m nfp ask --case cases/case_01 --query "Host mana yang pertama mengunduh payload?"
-```
-
-Perintah yang sudah aktif pada repositori saat ini adalah pembangkitan ulang PDF proposal dari sumber Python ReportLab (memerlukan Python 3.11+, paket `reportlab`, serta font lokal Poppins dan Consolas pada Windows):
+Untuk membangkitkan ulang PDF proposal dari sumber Python ReportLab (memerlukan Python 3.11+, paket `reportlab`, serta font lokal Poppins dan Consolas pada Windows):
 
 ```bash
 python scripts/build_proposal_pdf.py
@@ -214,13 +241,14 @@ Pengembangan utama dan pengujian dijalankan secara lokal di laptop anggota mengg
 - Python 3.11+ sebagai bahasa orkestrasi, detektor aturan, verifikator sitasi, dan pembuat laporan (`Jinja2`, `ReportLab`, `sqlite3`, `hashlib`).
 - Zeek dalam mode luring dengan keluaran JSON (`LogAscii::use_json=T`) untuk ekstraksi log protokol.
 - `tshark` dan `capinfos` dari paket Wireshark untuk validasi metadata capture, dekripsi TLS melalui `tls.keylog_file`, ekspor objek HTTP, dan pembangunan indeks `packets.sqlite`.
-- Ollama lokal (misalnya `qwen2.5:7b` atau `llama3.1:8b`) sebagai backend bawaan `--ai-mode local` agar metadata bukti tidak keluar dari perangkat analis; mode `api` bersifat opt-in hanya untuk sampel publik non-sensitif.
+- Ollama lokal (misalnya `qwen2.5:7b` atau `qwen2.5:1.5b`) sebagai backend bawaan `--ai-mode local` agar metadata bukti tidak keluar dari perangkat analis; mode `api` dinonaktifkan dan beralih otomatis ke `off`.
+- Konektor opsional Azure Blob Storage (`azure-storage-blob` + `azure-identity`) untuk menelusuri dan memverifikasi kasus pada storage account `stnfpkel3ev1212` (menggunakan `az login` di laptop atau Managed Identity di cloud), dengan degradasi luring yang jujur saat tidak terautentikasi.
 
 Mesin virtual gratis Azure for Students (B1s, B2pts v2, B2ats v2) hanya memiliki RAM 1 GiB, sehingga tidak cukup untuk ekstraksi Zeek atas rekaman puluhan megabita maupun inferensi Ollama lokal. VM Azure hanya digunakan untuk uji cadangan ringan dan selalu dihentikan lewat portal Azure (Stop/Deallocate) agar kuota kredit tidak terus berkurang.
 
 ## Struktur Repositori
 
-Struktur berikut mencakup tata letak target untuk empat domain. Modul 2 (Protect), Modul 5 (Report), CLI bersama, dan Lapisan 5b tersedia bersama `.github/`, `infra/`, `rules/`, `worker/`, `scripts/`, dan `docs/`. Modul `collect`, `extract`, dan `detect` di `src/nfp/` menunggu integrasi.
+Struktur berikut mencakup seluruh modul pipeline yang telah terintegrasi beserta konfigurasi aturan, worker cloud, dan pengujian:
 
 ```text
 network-forensics-fp-kelompok3-fordig/
@@ -232,22 +260,26 @@ network-forensics-fp-kelompok3-fordig/
     CODEOWNERS             # rules/ worker/ infra/ .github/ wajib approve Atha
   infra/                   # Terraform Azure: storage, Event Grid, queue, job, identity, akses (Atha)
   rules/                   # Konfigurasi deteksi JSON yang ter-deploy otomatis ke cases/_config/ (Oscaryavat)
-    ja4_watchlist.json     #   watchlist JA4 [{ja4, label}]; ambang detektor & allowlist menyusul di sini
+    detectors.json         #   ambang detektor, allowlist, port dikecualikan, filter eksternal
+    ja4_watchlist.json     #   watchlist JA4 non-browser C2 [{ja4, label}]
   worker/                  # Image worker Debian slim: Dockerfile, nfp.py, requirements.txt (Atha)
     workbench/             #   image workbench: helper wb, watchdog idle/TTL, perekam sesi (Atha)
   src/nfp/
-    cli.py                 # Orkestrator CLI: nfp run, verify, ask (Nisrina)
-    collect/               # Modul 1: magic, capinfos, salinan kerja, manifest.json (Atha)
-    protect/               # Modul 2: SHA-256, chained custody.jsonl, verify (Nisrina)
-    extract/               # Modul 3: Zeek JSON, tshark TLS, hosts.json, packets.sqlite (Atha)
-    detect/                # Modul 4: 4 detektor aturan -> alerts.json (Oscaryavat)
-    report/                # Modul 5: timeline.html luring & report.pdf (Nisrina)
-    agent/                 # Lapisan 5b: 5 tool read-only, ReAct loop, Citation Verifier (Arya)
+    cli.py                 # Orkestrator CLI: nfp run, detect, verify, report, triage, ask, web
+    pipeline.py            # Orkestrator pipeline end-to-end (Collect -> Protect -> Extract -> Detect -> 5b -> Report)
+    azure_client.py        # Konektor Azure Blob Storage & verifikator Proof-Carrying STIX 2.1
+    collect/               # Modul 1: magic, streaming PCAP/pcapng, DSB, salinan kerja, manifest.json
+    protect/               # Modul 2: SHA-256, chained custody.jsonl, verify
+    extract/               # Modul 3: multi-engine (Zeek/tshark, Docker, WSL, pure-Python fallback)
+    detect/                # Modul 4: 4 detektor aturan -> alerts.json
+    report/                # Modul 5: timeline.html luring & report.pdf
+    agent/                 # Lapisan 5b: 5 tool read-only, ReAct loop, Citation Verifier
+    web/                   # Antarmuka Web Studio lokal (nfp web)
   schemas/                 # Skema JSON kontrak antarmodul & fixture uji
   tests/
     unit/                  # Uji unit tiap modul
-    integration/           # Pemetaan paket Lapisan 5b dengan log Zeek dan TShark
-    eval/                  # Generator PCAP sintetis & evaluasi answer_key.yaml (Oscaryavat)
+    integration/           # Uji integrasi tim dan E2E pipeline pada PCAP nyata
+    eval/                  # Generator PCAP sintetis & evaluasi TP/FP/FN/F1 answer_key.yaml
   scripts/
     demo_agent.py          # Pembangkit artefak sintetis 5b tanpa PCAP atau layanan eksternal
     build_proposal_pdf.py  # Skrip pembangkit PDF rencana proyek akhir
