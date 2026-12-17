@@ -1,0 +1,21 @@
+# Kunci jawaban ground truth untuk harness evaluasi Modul 4 (tests/eval/evaluate.py).
+# Tambahkan kasus latihan Malware-Traffic-Analysis di sini dengan format yang sama.
+cases:
+  - name: c2_beacon
+    description: Skenario sintetis beacon C2 periodik setiap 60 detik
+    expected_alerts:
+      - type: c2_beacon
+        src: 10.11.4.101
+        dst: 198.51.100.23:443
+        attack: T1071.001
+    documented_false_positives: []
+
+  - name: dns_tunneling
+    description: Skenario sintetis DNS tunneling (subdomain panjang, entropi tinggi, TXT)
+    expected_alerts:
+      - type: dns_tunneling
+        src: 10.11.4.115
+        dst: 10.11.4.1:53
+        attack: T1071.004
+    documented_false_positives: []
+

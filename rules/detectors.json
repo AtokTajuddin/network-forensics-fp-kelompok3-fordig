@@ -1,0 +1,44 @@
+{
+  "allowlist": {
+    "domains": [],
+    "ips": []
+  },
+  "c2_beacon": {
+    "min_connections": 8,
+    "max_cv": 0.20,
+    "max_payload_cv": 0.35
+  },
+  "dns_tunneling": {
+    "min_avg_query_len": 40,
+    "min_entropy": 3.5,
+    "min_unique_subdomains": 100,
+    "min_txt_null_ratio": 0.30
+  },
+  "data_exfiltration": {
+    "min_out_in_ratio": 10.0,
+    "min_out_bytes": 1048576,
+    "min_post_bytes": 524288
+  },
+  "executable_download": {
+    "suspicious_extensions": [
+      ".exe",
+      ".dll",
+      ".bat",
+      ".ps1",
+      ".vbs",
+      ".scr",
+      ".msi"
+    ],
+    "suspicious_mimes": [
+      "application/x-dosexec",
+      "application/x-msdownload",
+      "application/x-executable"
+    ]
+  },
+  "tls_anomaly": {
+    "flag_self_signed": true,
+    "flag_missing_sni": true,
+    "flag_sni_mismatch": true
+  }
+}
+
